@@ -1,6 +1,7 @@
 import { eq } from "drizzle-orm"
-import { db } from "./index"
+import { db, DB_PATH } from "./index"
 import { config } from "./schema"
+import { nowSql } from "./time"
 
 export type ConfigItem = typeof config.$inferSelect
 
@@ -13,7 +14,7 @@ export function setConfig(key: string, value: string): void {
   const existing = db.select().from(config).where(eq(config.key, key)).get()
 
   if (existing) {
-    db.update(config).set({ value, updatedAt: new Date().toISOString() }).where(eq(config.key, key)).run()
+    db.update(config).set({ value, updatedAt: nowSql() }).where(eq(config.key, key)).run()
   } else {
     db.insert(config).values({ key, value }).run()
   }
@@ -34,6 +35,5 @@ export function resetConfig(key?: string): boolean {
 }
 
 export function getConfigPath(): string {
-  const home = process.env.HOME || "~"
-  return `${home}/.local/share/ytcli/ytcli.db`
+  return DB_PATH
 }

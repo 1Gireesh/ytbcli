@@ -2,7 +2,6 @@
 import yargs from "yargs"
 import { hideBin } from "yargs/helpers"
 
-// Commands
 import searchCommand from "./commands/search"
 import playCommand from "./commands/play"
 import playlistCommand from "./commands/playlist"
@@ -12,34 +11,61 @@ import configCommand from "./commands/config"
 import { exportAllCmd, importAllCmd } from "./commands/data"
 import downloadCommand from "./commands/download"
 import rateCommand from "./commands/rate"
-
-// Playback commands
 import { statusCmd, currentCmd, nextCmd, prevCmd, pauseCmd, stopCmd } from "./commands/playback"
+import { metaCommands } from "./commands/meta"
+import {
+  CLI_VERSION,
+  EXIT_CODES,
+  GLOBAL_OPTIONS,
+  configureGlobal,
+  emitError,
+  exitCodeFor,
+  registerCommands,
+  usageError,
+} from "./cli/runtime"
 
-yargs(hideBin(process.argv))
+const cli = yargs(hideBin(process.argv))
   .scriptName("ytcli")
-  // Search & Play
-  .command(searchCommand)
-  .command(playCommand)
-  // Data management
-  .command(playlistCommand)
-  .command(queueCommand)
-  .command(historyCommand)
-  .command(rateCommand)
-  // Config
-  .command(configCommand)
-  // Data import/export
-  .command(exportAllCmd)
-  .command(importAllCmd)
-  .command(downloadCommand)
-  // Playback control
-  .command(statusCmd)
-  .command(currentCmd)
-  .command(nextCmd)
-  .command(prevCmd)
-  .command(pauseCmd)
-  .command(stopCmd)
-  // Meta
+  .parserConfiguration({ "boolean-negation": false })
+  .version(CLI_VERSION)
+  .options(GLOBAL_OPTIONS as never)
+  .middleware((argv) => {
+    configureGlobal(argv as Record<string, unknown>)
+  })
+  .strict()
+  .strictCommands()
+  .strictOptions()
+
+registerCommands(cli, [
+  searchCommand,
+  playCommand,
+  playlistCommand,
+  queueCommand,
+  historyCommand,
+  rateCommand,
+  configCommand,
+  exportAllCmd,
+  importAllCmd,
+  downloadCommand,
+  statusCmd,
+  currentCmd,
+  nextCmd,
+  prevCmd,
+  pauseCmd,
+  stopCmd,
+  ...metaCommands,
+])
+
+cli
   .demandCommand(1, "You must specify a command")
   .help()
+  .fail((msg, err) => {
+    if (err) {
+      emitError(err, {})
+      process.exit(exitCodeFor(err))
+    }
+    const error = usageError(msg || "Invalid usage", "Run `ytcli --help` or `ytcli schema --json`.")
+    emitError(error, {})
+    process.exit(EXIT_CODES.USAGE)
+  })
   .parse()

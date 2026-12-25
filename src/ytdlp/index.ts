@@ -1,12 +1,24 @@
 import { spawn } from "child_process"
 import { mkdirSync } from "fs"
+import { getTimeoutMs } from "../cli/runtime"
 
 export interface SearchResult {
   id: string
   title: string
   channel: string
   duration: string
+  durationSeconds?: number
   url: string
+}
+
+export function parseDurationToSeconds(duration: string): number | undefined {
+  const parts = duration.split(":").map(Number)
+  if (parts.some((p) => Number.isNaN(p))) return undefined
+  if (parts.length === 2 && parts[0] !== undefined && parts[1] !== undefined) return parts[0] * 60 + parts[1]
+  if (parts.length === 3 && parts[0] !== undefined && parts[1] !== undefined && parts[2] !== undefined) {
+    return parts[0] * 3600 + parts[1] * 60 + parts[2]
+  }
+  return undefined
 }
 
 interface InnerTubeResponse {
@@ -45,6 +57,7 @@ async function innertubeSearch(query: string, count = 5): Promise<SearchResult[]
     query,
   }
 
+  const timeoutMs = getTimeoutMs(30000)
   const res = await fetch("https://www.youtube.com/youtubei/v1/search?prettyPrint=false", {
     method: "POST",
     headers: {
@@ -53,11 +66,12 @@ async function innertubeSearch(query: string, count = 5): Promise<SearchResult[]
       "X-YouTube-Client-Version": CLIENT.clientVersion,
     },
     body: JSON.stringify(body),
+    signal: timeoutMs && timeoutMs > 0 ? AbortSignal.timeout(timeoutMs) : undefined,
   })
 
   if (!res.ok) throw new Error(`YouTube API error: ${res.status}`)
 
-  const data: InnerTubeResponse = await res.json()
+  const data = (await res.json()) as InnerTubeResponse
   const items = data.contents?.twoColumnSearchResultsRenderer?.primaryContents
     ?.sectionListRenderer?.contents?.[0]?.itemSectionRenderer?.contents || []
 
@@ -65,11 +79,13 @@ async function innertubeSearch(query: string, count = 5): Promise<SearchResult[]
   for (const item of items) {
     const v = item.videoRenderer
     if (!v) continue
+    const duration = v.lengthText?.simpleText || "0:00"
     results.push({
       id: v.videoId,
       title: v.title.runs[0]?.text || "Unknown",
       channel: v.ownerText.runs[0]?.text || "Unknown",
-      duration: v.lengthText?.simpleText || "0:00",
+      duration,
+      durationSeconds: parseDurationToSeconds(duration),
       url: `https://www.youtube.com/watch?v=${v.videoId}`,
     })
     if (results.length >= count) break
@@ -78,7 +94,7 @@ async function innertubeSearch(query: string, count = 5): Promise<SearchResult[]
   return results
 }
 
-function runYtdlp(args: string[], timeout = 60000): Promise<string> {
+function runYtdlp(args: string[], timeout = getTimeoutMs(60000) ?? 60000): Promise<string> {
   return new Promise((resolve, reject) => {
     const proc = spawn("yt-dlp", args, {
       stdio: ["ignore", "pipe", "pipe"],
@@ -140,6 +156,7 @@ async function ytdlpSearch(query: string, count = 5): Promise<SearchResult[]> {
         title: data.title,
         channel: data.channel || data.uploader || "Unknown",
         duration: `${mins}:${secs.toString().padStart(2, "0")}`,
+        durationSeconds: data.duration || undefined,
         url: data.webpage_url || `https://www.youtube.com/watch?v=${data.id}`,
       })
     } catch {
@@ -164,8 +181,29 @@ export async function getVideoInfo(url: string): Promise<{ id: string; title: st
   if (!videoId) return null
 
   try {
-    const results = await innertubeSearch(videoId, 1)
-    return results[0] || null
+    const results = await innertubeSearch(videoId, 5)
+    const hit = results.find(result => result.id === videoId)
+    if (hit) return hit
+  } catch {}
+
+  try {
+    const output = await runYtdlp([
+      `https://www.youtube.com/watch?v=${videoId}`,
+      "--dump-json",
+      "--no-download",
+      "--no-warnings",
+      "--extractor-args", "youtube:player_client=android",
+    ], 15000)
+    const data = JSON.parse(output.trim().split("\n")[0] || "{}")
+    if (!data.id) return null
+    const mins = Math.floor((data.duration || 0) / 60)
+    const secs = (data.duration || 0) % 60
+    return {
+      id: data.id,
+      title: data.title || "Unknown",
+      channel: data.channel || data.uploader || "Unknown",
+      duration: `${mins}:${secs.toString().padStart(2, "0")}`,
+    }
   } catch {
     return null
   }
@@ -173,6 +211,7 @@ export async function getVideoInfo(url: string): Promise<{ id: string; title: st
 
 export interface DownloadAudioOptions {
   outputDir: string
+  timeoutMs?: number
 }
 
 export async function downloadAudio(urls: string[], options: DownloadAudioOptions): Promise<void> {
@@ -199,8 +238,21 @@ export async function downloadAudio(urls: string[], options: DownloadAudioOption
     const proc = spawn("yt-dlp", args, {
       stdio: "inherit",
     })
+    let settled = false
+    const timeoutMs = options.timeoutMs
+    const timer = timeoutMs && timeoutMs > 0
+      ? setTimeout(() => {
+          if (settled) return
+          settled = true
+          proc.kill("SIGTERM")
+          reject(new Error("yt-dlp timed out"))
+        }, timeoutMs)
+      : null
 
     proc.on("close", (code) => {
+      if (settled) return
+      settled = true
+      if (timer) clearTimeout(timer)
       if (code === 0) {
         resolve()
       } else {
@@ -208,6 +260,11 @@ export async function downloadAudio(urls: string[], options: DownloadAudioOption
       }
     })
 
-    proc.on("error", reject)
+    proc.on("error", (err) => {
+      if (settled) return
+      settled = true
+      if (timer) clearTimeout(timer)
+      reject(err)
+    })
   })
 }

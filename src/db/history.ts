@@ -23,7 +23,7 @@ export function addToHistory(
     watchedDuration: watchedDuration || null,
   }).run()
 
-  return db.select().from(history).orderBy(desc(history.playedAt)).limit(1).get()!
+  return db.select().from(history).orderBy(desc(history.id)).limit(1).get()!
 }
 
 export function removeFromHistory(index: number): boolean {
@@ -36,14 +36,45 @@ export function removeFromHistory(index: number): boolean {
   return true
 }
 
+export function removeFromHistoryById(id: number): boolean {
+  const item = db.select().from(history).where(eq(history.id, id)).get()
+  if (!item) return false
+  db.delete(history).where(eq(history.id, id)).run()
+  return true
+}
+
 export function removeByUrl(url: string): number {
   const result = db.delete(history).where(eq(history.url, url)).run()
   return result.changes
 }
 
+function olderThanCondition(olderThanDays: number) {
+  const days = Math.max(0, olderThanDays)
+  return sql`datetime(played_at) < datetime('now', ${`-${days} days`})`
+}
+
+export function getHistoryItemById(id: number): HistoryItem | null {
+  return db.select().from(history).where(eq(history.id, id)).get() || null
+}
+
+export function countHistory(): number {
+  return db.select({ id: history.id }).from(history).all().length
+}
+
+export function countHistoryToClear(olderThanDays?: number): number {
+  if (olderThanDays !== undefined) {
+    return db.select({ id: history.id }).from(history).where(olderThanCondition(olderThanDays)).all().length
+  }
+  return db.select({ id: history.id }).from(history).all().length
+}
+
+export function countHistoryByUrl(url: string): number {
+  return db.select({ id: history.id }).from(history).where(eq(history.url, url)).all().length
+}
+
 export function clearHistory(olderThanDays?: number): number {
-  if (olderThanDays) {
-    const result = db.delete(history).where(sql`played_at < datetime('now', '-${olderThanDays} days')`).run()
+  if (olderThanDays !== undefined) {
+    const result = db.delete(history).where(olderThanCondition(olderThanDays)).run()
     return result.changes
   }
 
@@ -59,7 +90,7 @@ export type HistoryItemWithRating = HistoryItem & {
 
 export function getHistoryItems(limit: number = 50, offset: number = 0, minRating?: number): HistoryItemWithRating[] {
   const ratingsMap = getRatingsMap()
-  const items = db.select().from(history).orderBy(desc(history.playedAt)).limit(minRating !== undefined ? 1000 : limit).offset(minRating !== undefined ? 0 : offset).all()
+  const items = db.select().from(history).orderBy(desc(history.playedAt), desc(history.id)).limit(minRating !== undefined ? 1000 : limit).offset(minRating !== undefined ? 0 : offset).all()
   const withRatings = items.map(item => ({
     ...item,
     rating: ratingsMap.get(item.url) ?? null,
@@ -78,7 +109,7 @@ export function searchHistory(query: string): HistoryItemWithRating[] {
   const ratingsMap = getRatingsMap()
   return db.select().from(history)
     .where(or(like(history.url, `%${query}%`), like(history.title, `%${query}%`)))
-    .orderBy(desc(history.playedAt))
+    .orderBy(desc(history.playedAt), desc(history.id))
     .all()
     .map(item => ({
       ...item,
@@ -96,7 +127,7 @@ export function filterHistory(query: string, field: "title" | "url" | "channel" 
         ? like(history.url, `%${query}%`)
         : like(history.channel, `%${query}%`)
 
-  return db.select().from(history).where(whereClause).orderBy(desc(history.playedAt)).all().map(item => ({
+  return db.select().from(history).where(whereClause).orderBy(desc(history.playedAt), desc(history.id)).all().map(item => ({
     ...item,
     rating: ratingsMap.get(item.url) ?? null,
   }))
@@ -114,7 +145,10 @@ export function sortHistory(by: "date" | "title" | "url" | "channel" | "rating")
   }
 
   if (by === "date") {
-    return items.sort((a, b) => ((b.playedAt || "") > (a.playedAt || "") ? 1 : -1))
+    return items.sort((a, b) => {
+      const dateCompare = (b.playedAt || "").localeCompare(a.playedAt || "")
+      return dateCompare !== 0 ? dateCompare : b.id - a.id
+    })
   }
 
   if (by === "title") {
@@ -141,7 +175,7 @@ export function getHistoryStats(): { total: number; uniqueUrls: number; channels
 }
 
 export function getRecentItems(count: number = 10): HistoryItem[] {
-  return db.select().from(history).orderBy(desc(history.playedAt)).limit(count).all()
+  return db.select().from(history).orderBy(desc(history.playedAt), desc(history.id)).limit(count).all()
 }
 
 export function getTopItems(count: number = 10): HistoryItem[] {
@@ -167,7 +201,7 @@ export function getUniqueItems(): HistoryItem[] {
   const seen = new Set<string>()
   const unique: HistoryItem[] = []
 
-  const items = db.select().from(history).orderBy(desc(history.playedAt)).all()
+  const items = db.select().from(history).orderBy(desc(history.playedAt), desc(history.id)).all()
   for (const item of items) {
     if (!seen.has(item.url)) {
       seen.add(item.url)
@@ -178,8 +212,8 @@ export function getUniqueItems(): HistoryItem[] {
   return unique
 }
 
-export function deduplicateHistory(): number {
-  const items = db.select().from(history).orderBy(desc(history.playedAt)).all()
+function duplicateHistoryIds(): number[] {
+  const items = db.select().from(history).orderBy(desc(history.playedAt), desc(history.id)).all()
   const seen = new Set<string>()
   const toDelete: number[] = []
 
@@ -191,15 +225,23 @@ export function deduplicateHistory(): number {
     }
   }
 
+  return toDelete
+}
+
+export function countDuplicateHistory(): number {
+  return duplicateHistoryIds().length
+}
+
+export function deduplicateHistory(): number {
+  const toDelete = duplicateHistoryIds()
   for (const id of toDelete) {
     db.delete(history).where(eq(history.id, id)).run()
   }
-
   return toDelete.length
 }
 
 export function exportHistory(limit?: number): HistoryItem[] {
-  const query = db.select().from(history).orderBy(desc(history.playedAt))
+  const query = db.select().from(history).orderBy(desc(history.playedAt), desc(history.id))
   return (limit ? query.limit(limit) : query).all()
 }
 

@@ -17,5 +17,6 @@
   "dependencies": {
     "drizzle-orm": "^0.45.2",
     "yargs": "^18.0.0"
-  }
+  },
+  "version": "1.0.0"
 }

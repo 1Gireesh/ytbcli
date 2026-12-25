@@ -1,6 +1,7 @@
 import net from "node:net"
 import { EventEmitter } from "node:events"
 import type { MpvCommand, MpvResponse, MpvEvent, MpvClientOptions } from "./types"
+import { getTimeoutMs } from "../cli/runtime"
 
 export class MpvClient extends EventEmitter {
   private socket: net.Socket | null = null
@@ -16,9 +17,38 @@ export class MpvClient extends EventEmitter {
 
   connect(): Promise<void> {
     return new Promise((resolve, reject) => {
-      this.socket = net.createConnection(this.socketPath)
+      let settled = false
+      const timeoutMs = getTimeoutMs(5000) ?? 5000
+      const socket = net.createConnection(this.socketPath)
+      this.socket = socket
+      const connectTimer = timeoutMs > 0 ? setTimeout(() => {
+        if (settled) return
+        settled = true
+        socket.destroy()
+        reject(new Error("mpv connection timed out"))
+      }, timeoutMs) : null
 
-      this.socket.on("connect", () => resolve())
+      socket.on("connect", () => {
+        if (settled) return
+        settled = true
+        if (connectTimer) clearTimeout(connectTimer)
+        resolve()
+      })
+
+      socket.on("error", (err) => {
+        if (!settled) {
+          settled = true
+          if (connectTimer) clearTimeout(connectTimer)
+        }
+        if (this.pendingRequests.size > 0) {
+          for (const pending of this.pendingRequests.values()) {
+            clearTimeout(pending.timer)
+            pending.reject(err)
+          }
+          this.pendingRequests.clear()
+        }
+        reject(err)
+      })
 
       this.socket.on("data", (data) => {
         this.buffer += data.toString()
@@ -38,24 +68,13 @@ export class MpvClient extends EventEmitter {
               }
               if ("event" in msg) this.emit("event", msg as MpvEvent)
             } catch (err) {
-              this.emit("error", err)
+              this.emit("parseError", err)
             }
           }
         }
       })
 
-      this.socket.on("error", (err) => {
-        if (this.pendingRequests.size > 0) {
-          for (const pending of this.pendingRequests.values()) {
-            clearTimeout(pending.timer)
-            pending.reject(err)
-          }
-          this.pendingRequests.clear()
-        }
-        reject(err)
-      })
-
-      this.socket.on("close", () => {
+      socket.on("close", () => {
         for (const pending of this.pendingRequests.values()) {
           clearTimeout(pending.timer)
           pending.reject(new Error("Connection closed"))
@@ -80,14 +99,14 @@ export class MpvClient extends EventEmitter {
   }
 
   setProperty(property: string, value: unknown): Promise<void> {
-    return this.command("set_property", property, value) as Promise<void>
+    return this.command("set_property", property, value as string | number | boolean) as Promise<void>
   }
 
   observeProperty(id: number, property: string): Promise<void> {
     return this.command("observe_property", id, property) as Promise<void>
   }
 
-  private send(msg: Omit<MpvCommand, "request_id">, timeout: number = 5000): Promise<unknown> {
+  private send(msg: Omit<MpvCommand, "request_id">, timeout: number = getTimeoutMs(5000) ?? 5000): Promise<unknown> {
     if (!this.socket) throw new Error("Not connected to mpv")
     const requestId = ++this.requestId
     return new Promise((resolve, reject) => {

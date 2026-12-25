@@ -1,11 +1,13 @@
 import { eq, like, sql } from "drizzle-orm";
 import { db } from "./index";
 import { playlists, playlistItems } from "./schema";
+import { nowSql } from "./time";
 
 export type Playlist = typeof playlists.$inferSelect;
 export type PlaylistItem = typeof playlistItems.$inferSelect;
 
 export function createPlaylist(name: string): Playlist {
+  if (getPlaylist(name)) throw new Error(`Playlist "${name}" already exists`);
   db.insert(playlists).values({ name }).run();
   return db.select().from(playlists).where(eq(playlists.name, name)).get()!;
 }
@@ -16,9 +18,12 @@ export function deletePlaylist(name: string): boolean {
 }
 
 export function renamePlaylist(oldName: string, newName: string): boolean {
+  if (oldName !== newName && getPlaylist(newName)) {
+    throw new Error(`Playlist "${newName}" already exists`);
+  }
   const result = db
     .update(playlists)
-    .set({ name: newName, updatedAt: new Date().toISOString() })
+    .set({ name: newName, updatedAt: nowSql() })
     .where(eq(playlists.name, oldName))
     .run();
   return result.changes > 0;
@@ -199,6 +204,42 @@ export function getPlaylistItems(playlistName: string): PlaylistItem[] {
     .where(eq(playlistItems.playlistId, playlist.id))
     .orderBy(playlistItems.position)
     .all();
+}
+
+export function removePlaylistItemById(playlistName: string, itemId: number): boolean {
+  const items = getPlaylistItems(playlistName);
+  const index = items.findIndex((item) => item.id === itemId);
+  if (index < 0) return false;
+  return removePlaylistItem(playlistName, index);
+}
+
+export function movePlaylistItemById(playlistName: string, itemId: number, to: number): boolean {
+  const items = getPlaylistItems(playlistName);
+  const index = items.findIndex((item) => item.id === itemId);
+  if (index < 0) return false;
+  return movePlaylistItem(playlistName, index, to);
+}
+
+export function getPlaylistItemById(playlistName: string, itemId: number): PlaylistItem | null {
+  return getPlaylistItems(playlistName).find((item) => item.id === itemId) || null;
+}
+
+export function findPlaylistItemById(itemId: number): { playlist: Playlist; item: PlaylistItem; index: number } | null {
+  const item = db.select().from(playlistItems).where(eq(playlistItems.id, itemId)).get();
+  if (!item) return null;
+  const playlist = db.select().from(playlists).where(eq(playlists.id, item.playlistId)).get();
+  if (!playlist) return null;
+  const items = getPlaylistItems(playlist.name);
+  const index = items.findIndex((entry) => entry.id === itemId);
+  return { playlist, item, index };
+}
+
+export function swapPlaylistItemsById(playlistName: string, id1: number, id2: number): boolean {
+  const items = getPlaylistItems(playlistName);
+  const index1 = items.findIndex((item) => item.id === id1);
+  const index2 = items.findIndex((item) => item.id === id2);
+  if (index1 < 0 || index2 < 0) return false;
+  return swapPlaylistItems(playlistName, index1, index2);
 }
 
 export function clearPlaylist(playlistName: string): boolean {

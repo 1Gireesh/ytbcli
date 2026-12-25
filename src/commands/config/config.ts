@@ -1,5 +1,15 @@
 import type { CommandModule } from "yargs"
 import { getConfig, setConfig, listConfig, resetConfig, getConfigPath } from "../../db/config"
+import {
+  checkRevision,
+  emitList,
+  emitSuccess,
+  isDryRun,
+  notFound,
+  requireConfirmation,
+  stateRevision,
+  validationError,
+} from "../../cli/runtime"
 
 export const getCmd: CommandModule = {
   command: "get <key>",
@@ -10,8 +20,12 @@ export const getCmd: CommandModule = {
       type: "string",
     }),
   handler: (argv) => {
-    const value = getConfig(argv.key as string)
-    console.log(value !== undefined ? value : "Not found")
+    const key = argv.key as string
+    const value = getConfig(key)
+    if (value === undefined) {
+      throw notFound(`Config key "${key}" not found`, "List keys with `ytcli config list`.")
+    }
+    emitSuccess(argv, { key, value })
   },
 }
 
@@ -29,17 +43,28 @@ export const setCmd: CommandModule = {
         type: "string",
       }),
   handler: (argv) => {
-    setConfig(argv.key as string, argv.value as string)
-    console.log("Set")
+    const key = argv.key as string
+    const value = argv.value as string
+    if (!key.trim()) throw validationError("Config key cannot be empty")
+    checkRevision(argv, stateRevision(listConfig()))
+    if (isDryRun(argv)) {
+      emitSuccess(argv, { dryRun: true, action: "config.set", key, value })
+      return
+    }
+    setConfig(key, value)
+    emitSuccess(argv, { key, value }, "Set")
   },
 }
 
 export const listCmd: CommandModule = {
   command: "list",
   describe: "List all config values",
-  handler: () => {
+  handler: (argv) => {
     const items = listConfig()
-    console.log(JSON.stringify(items, null, 2))
+    emitList(argv, items, {
+      total: items.length,
+      extra: { revision: stateRevision(items) },
+    })
   },
 }
 
@@ -51,17 +76,39 @@ export const resetCmd: CommandModule = {
       description: "Config key to reset",
       type: "string",
     }),
-  handler: (argv) => {
-    const result = resetConfig(argv.key as string | undefined)
-    console.log(result ? "Reset" : "Nothing to reset")
+  handler: async (argv) => {
+    const key = argv.key as string | undefined
+    const items = listConfig()
+    if (key !== undefined) {
+      const existing = items.find((item) => item.key === key)
+      if (!existing) throw notFound(`Config key "${key}" not found`, "List keys with `ytcli config list`.")
+      checkRevision(argv, stateRevision(items))
+      if (isDryRun(argv)) {
+        emitSuccess(argv, { dryRun: true, action: "config.reset", key, wouldReset: true })
+        return
+      }
+      await requireConfirmation(argv, `Reset config key "${key}"?`)
+      const changed = resetConfig(key)
+      emitSuccess(argv, { reset: key, changed, removed: changed ? 1 : 0 }, "Reset")
+      return
+    }
+
+    checkRevision(argv, stateRevision(items))
+    if (isDryRun(argv)) {
+      emitSuccess(argv, { dryRun: true, action: "config.reset", key: null, wouldClear: items.length })
+      return
+    }
+    await requireConfirmation(argv, `Reset all ${items.length} config key(s)?`)
+    const changed = resetConfig()
+    emitSuccess(argv, { reset: "all", changed, removed: changed ? items.length : 0 }, changed ? "Reset" : "Nothing to reset")
   },
 }
 
 export const pathCmd: CommandModule = {
   command: "path",
-  describe: "Show config file path",
-  handler: () => {
-    console.log(getConfigPath())
+  describe: "Show database/config path",
+  handler: (argv) => {
+    emitSuccess(argv, { path: getConfigPath(), database: getConfigPath() })
   },
 }
 
@@ -78,7 +125,8 @@ function getFzfAliases(): string {
 export const fzfAliasesCmd: CommandModule = {
   command: "fzf-aliases",
   describe: "Print shell aliases/functions for fzf-powered helpers",
-  handler: () => {
-    console.log(getFzfAliases())
+  handler: (argv) => {
+    const aliases = getFzfAliases()
+    emitSuccess(argv, { aliases }, aliases)
   },
 }

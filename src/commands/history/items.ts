@@ -1,23 +1,53 @@
 import type { CommandModule } from "yargs"
-import { addToHistory, getHistoryItems, searchHistory, filterHistory, sortHistory, getHistoryStats, getRecentItems, getTopItems, getUniqueItems, deduplicateHistory, removeFromHistory, removeByUrl, clearHistory, type HistoryItem } from "../../db/history"
-import { withClient } from "../playback"
-import { commands as mpv } from "../../mpv"
-import { add as addToQueue, clear as clearQueue, setCurrent } from "../../db/queue"
-import { getRepeatMode } from "../../db/playback"
-import { HISTORY_CACHE_PATH, readJsonCache, writeJsonCache } from "../cache"
+import {
+  getHistoryItems,
+  getHistoryItemById,
+  searchHistory,
+  filterHistory,
+  sortHistory,
+  getHistoryStats,
+  getRecentItems,
+  getTopItems,
+  getUniqueItems,
+  deduplicateHistory,
+  countDuplicateHistory,
+  removeFromHistoryById,
+  removeByUrl,
+  countHistoryByUrl,
+  countHistoryToClear,
+  clearHistory,
+  addToHistory,
+  type HistoryItem,
+} from "../../db/history"
+import { withClient, syncQueueToMpv } from "../playback"
+import { add as addToQueue, clear as clearQueue, list as listQueue, setCurrent } from "../../db/queue"
+import { getHistoryCachePath, readJsonCache, writeJsonCache } from "../cache"
+import {
+  checkRevision,
+  emitList,
+  emitSuccess,
+  isDryRun,
+  notFound,
+  outputFormat,
+  requireConfirmation,
+  stateRevision,
+  usageError,
+  validationError,
+} from "../../cli/runtime"
 
-function writeHistoryCache(items: HistoryItem[]): void {
-  writeJsonCache(HISTORY_CACHE_PATH, items)
+function parsePositiveInt(value: unknown, label: string): number {
+  if (typeof value !== "number" || !Number.isInteger(value) || value < 1) {
+    throw validationError(`${label} must be a positive integer`)
+  }
+  return value
 }
 
-function printHistoryBrowse(items: HistoryItem[]): void {
-  for (let i = 0; i < items.length; i++) {
-    const item = items[i]
-    console.log(`${i + 1}. ${item.title || item.url}`)
-    console.log(`   ${item.channel || "Unknown"}`)
-    console.log(`   ${item.url}`)
-    console.log()
-  }
+function parsePage(argv: Record<string, unknown>, defaultLimit = 50): { limit: number; offset: number } {
+  const limit = argv.limit === undefined ? defaultLimit : Number(argv.limit)
+  const offset = argv.offset === undefined ? 0 : Number(argv.offset)
+  if (!Number.isInteger(limit) || limit < 0) throw validationError("--limit must be a non-negative integer")
+  if (!Number.isInteger(offset) || offset < 0) throw validationError("--offset must be a non-negative integer")
+  return { limit, offset }
 }
 
 export const listCmd: CommandModule = {
@@ -45,28 +75,45 @@ export const listCmd: CommandModule = {
         choices: ["date", "rating", "title", "url", "channel"],
       })
       .option("plain", {
-        description: "Output as: index<TAB>title-or-url<TAB>channel",
+        description: "Output as: index<TAB>title<TAB>channel",
         type: "boolean",
         default: false,
       }),
   handler: (argv) => {
-    let items = getHistoryItems(
-      argv.limit as number,
-      argv.offset as number,
-      argv["min-rating"] as number | undefined,
-    )
-    if (argv.sort) {
-      items = sortHistory(argv.sort as "date" | "title" | "url" | "channel" | "rating")
+    const { limit, offset } = parsePage(argv as Record<string, unknown>, 50)
+    const minRating = argv["min-rating"] as number | undefined
+    if (minRating !== undefined && (!Number.isFinite(minRating) || minRating < 1 || minRating > 10)) {
+      throw validationError("--min-rating must be between 1 and 10")
     }
-    writeHistoryCache(items)
-    if (argv.plain) {
-      for (let i = 0; i < items.length; i++) {
-        const ratingStr = items[i].rating ? `\t[${items[i].rating}/10]` : ""
-        console.log(`${i + 1}\t${items[i].title || items[i].url}\t${items[i].channel || ""}${ratingStr}`)
-      }
-      return
+    const sort = argv.sort as "date" | "title" | "url" | "channel" | "rating" | undefined
+
+    let matched = sort
+      ? sortHistory(sort)
+      : getHistoryItems(1_000_000, 0, minRating)
+    if (minRating !== undefined) {
+      matched = matched.filter((item) => item.rating !== null && item.rating !== undefined && item.rating >= minRating)
     }
-    console.log(JSON.stringify(items, null, 2))
+    const total = matched.length
+    const page = matched.slice(offset, offset + limit)
+    const plain = Boolean(argv.plain) && outputFormat(argv as Record<string, unknown>) === "table"
+    emitList(argv, page, {
+      total,
+      offset,
+      limit,
+      extra: {
+        ...(minRating !== undefined ? { minRating } : {}),
+        ...(sort ? { sort } : {}),
+      },
+      human: plain
+        ? (items) => {
+            for (let i = 0; i < items.length; i++) {
+              const item = items[i]!
+              const ratingStr = item.rating ? `\t[${item.rating}/10]` : ""
+              console.log(`${offset + i + 1}\t${item.title || item.url}\t${item.channel || ""}${ratingStr}`)
+            }
+          }
+        : undefined,
+    })
   },
 }
 
@@ -74,20 +121,45 @@ export const browseCmd: CommandModule = {
   command: "browse [count]",
   describe: "Browse recent history with numbers (for quick play by number)",
   builder: (yargs) =>
-    yargs.positional("count", {
-      description: "Number of history items to browse",
-      type: "number",
-      default: 20,
-    }),
+    yargs
+      .positional("count", {
+        description: "Number of history items to browse",
+        type: "number",
+        default: 20,
+      })
+      .option("offset", {
+        description: "Pagination offset",
+        type: "number",
+        default: 0,
+      }),
   handler: (argv) => {
-    const items = getHistoryItems(argv.count as number, 0)
-    if (items.length === 0) {
-      console.log("History is empty")
-      return
+    const count = parsePositiveInt(argv.count, "Count")
+    const offset = Number(argv.offset ?? 0)
+    if (!Number.isInteger(offset) || offset < 0) throw validationError("--offset must be a non-negative integer")
+    const items = getHistoryItems(count, offset)
+    if (!isDryRun(argv) && items.length > 0) {
+      writeJsonCache(getHistoryCachePath(), items)
     }
-    writeHistoryCache(items)
-    printHistoryBrowse(items)
-    console.log("Play any result: ytcli history play <number>")
+    emitList(argv, items, {
+      total: getHistoryItems(1_000_000, 0).length,
+      offset,
+      limit: count,
+      extra: { cached: items.length > 0 && !isDryRun(argv) },
+      human: (list) => {
+        if (list.length === 0) {
+          console.log("History is empty")
+          return
+        }
+        for (let i = 0; i < list.length; i++) {
+          const item = list[i]!
+          console.log(`${offset + i + 1}. ${item.title || item.url}`)
+          console.log(`   ${item.channel || "Unknown"}`)
+          console.log(`   ${item.url}`)
+          console.log()
+        }
+        console.log("Play any result: ytcli history play <number>")
+      },
+    })
   },
 }
 
@@ -100,14 +172,18 @@ export const searchCmd: CommandModule = {
       type: "string",
     }),
   handler: (argv) => {
-    const items = searchHistory(argv.query as string)
-    console.log(JSON.stringify(items, null, 2))
+    const query = argv.query as string
+    const items = searchHistory(query)
+    emitList(argv, items, {
+      total: items.length,
+      extra: { query },
+    })
   },
 }
 
 export const filterCmd: CommandModule = {
   command: "filter <query>",
-  describe: "Filter history by query",
+  describe: "Filter history by query and field",
   builder: (yargs) =>
     yargs
       .positional("query", {
@@ -121,17 +197,21 @@ export const filterCmd: CommandModule = {
         default: "all",
       }),
   handler: (argv) => {
-    const items = filterHistory(argv.query as string, argv.field as "title" | "url" | "channel" | "all")
-    console.log(JSON.stringify(items, null, 2))
+    const query = argv.query as string
+    const field = argv.field as "title" | "url" | "channel" | "all"
+    const items = filterHistory(query, field)
+    emitList(argv, items, {
+      total: items.length,
+      extra: { query, field },
+    })
   },
 }
 
 export const infoCmd: CommandModule = {
   command: "info",
-  describe: "Show history statistics",
-  handler: () => {
-    const stats = getHistoryStats()
-    console.log(JSON.stringify(stats, null, 2))
+  describe: "Show history statistics (alias of stats)",
+  handler: (argv) => {
+    emitSuccess(argv, getHistoryStats())
   },
 }
 
@@ -145,22 +225,57 @@ export const recentCmd: CommandModule = {
       default: 10,
     }),
   handler: (argv) => {
-    const items = getRecentItems(argv.count as number)
-    console.log(JSON.stringify(items, null, 2))
+    const count = parsePositiveInt(argv.count, "Count")
+    const items = getRecentItems(count)
+    emitList(argv, items, { total: items.length, limit: count })
   },
 }
 
 export const removeCmd: CommandModule = {
-  command: "remove <index>",
-  describe: "Remove a specific history entry",
+  command: "remove [index]",
+  describe: "Remove a history entry by 1-based index or --id",
   builder: (yargs) =>
-    yargs.positional("index", {
-      description: "History index to remove",
-      type: "number",
-    }),
-  handler: (argv) => {
-    const result = removeFromHistory(argv.index as number)
-    console.log(result ? "Removed" : "Not found")
+    yargs
+      .positional("index", {
+        description: "History item number to remove (1-based)",
+        type: "number",
+      })
+      .option("id", {
+        description: "History entry stable ID to remove",
+        type: "number",
+      }),
+  handler: async (argv) => {
+    let target: HistoryItem | null = null
+    let index = -1
+    if (argv.id !== undefined) {
+      if (typeof argv.id !== "number") throw validationError("--id must be a numeric history entry ID")
+      target = getHistoryItemById(argv.id)
+      if (!target) throw notFound(`History entry id ${argv.id} not found`)
+    } else if (argv.index !== undefined) {
+      const wanted = parsePositiveInt(argv.index, "History index")
+      const items = getHistoryItems(1_000_000, 0)
+      if (wanted > items.length) {
+        throw notFound(`History index ${wanted} not found`, `Valid range is 1-${items.length}.`)
+      }
+      index = wanted - 1
+      target = items[index]!
+    } else {
+      throw usageError("Specify a history index or --id")
+    }
+
+    if (isDryRun(argv)) {
+      emitSuccess(argv, {
+        dryRun: true,
+        action: "history.remove",
+        removed: target,
+        ...(index >= 0 ? { index: index + 1 } : {}),
+      })
+      return
+    }
+    await requireConfirmation(argv, `Remove history entry id ${target.id} (${target.title || target.url})?`)
+    const removed = removeFromHistoryById(target.id)
+    if (!removed) throw notFound(`History entry id ${target.id} not found`)
+    emitSuccess(argv, { removed: target }, "Removed history entry")
   },
 }
 
@@ -172,23 +287,52 @@ export const removeUrlCmd: CommandModule = {
       description: "URL to remove from history",
       type: "string",
     }),
-  handler: (argv) => {
-    const count = removeByUrl(argv.url as string)
-    console.log(`Removed ${count} entries`)
+  handler: async (argv) => {
+    const url = argv.url as string
+    const count = countHistoryByUrl(url)
+    if (count === 0) throw notFound(`No history entries for URL: ${url}`)
+    if (isDryRun(argv)) {
+      emitSuccess(argv, { dryRun: true, action: "history.remove-url", url, wouldRemove: count })
+      return
+    }
+    await requireConfirmation(argv, `Remove ${count} history entries for ${url}?`)
+    const removed = removeByUrl(url)
+    emitSuccess(argv, { url, removed }, `Removed ${removed} entries`)
   },
 }
 
 export const clearCmd: CommandModule = {
   command: "clear",
-  describe: "Clear all play history",
+  describe: "Clear all or old history",
   builder: (yargs) =>
     yargs.option("older-than", {
       description: "Clear entries older than N days",
       type: "number",
     }),
-  handler: (argv) => {
-    const count = clearHistory(argv["older-than"] as number | undefined)
-    console.log(`Cleared ${count} entries`)
+  handler: async (argv) => {
+    const olderThan = argv["older-than"] as number | undefined
+    if (olderThan !== undefined && (!Number.isFinite(olderThan) || olderThan < 0)) {
+      throw validationError("--older-than must be a non-negative number of days")
+    }
+    const count = countHistoryToClear(olderThan)
+    if (isDryRun(argv)) {
+      emitSuccess(argv, {
+        dryRun: true,
+        action: "history.clear",
+        wouldClear: count,
+        ...(olderThan !== undefined ? { olderThan } : {}),
+      })
+      return
+    }
+    await requireConfirmation(
+      argv,
+      olderThan !== undefined ? `Clear ${count} history entries older than ${olderThan} day(s)?` : `Clear all ${count} history entries?`,
+    )
+    const cleared = clearHistory(olderThan)
+    emitSuccess(argv, {
+      cleared,
+      ...(olderThan !== undefined ? { olderThan } : {}),
+    }, `Cleared ${cleared} entries`)
   },
 }
 
@@ -202,26 +346,29 @@ export const sortCmd: CommandModule = {
       choices: ["date", "rating", "title", "url", "channel"],
     }),
   handler: (argv) => {
-    const items = sortHistory(argv.by as "date" | "rating" | "title" | "url" | "channel")
-    console.log(JSON.stringify(items, null, 2))
+    const by = argv.by as "date" | "rating" | "title" | "url" | "channel"
+    const items = sortHistory(by)
+    emitList(argv, items, {
+      total: items.length,
+      extra: { sort: by },
+    })
   },
 }
 
 export const statsCmd: CommandModule = {
   command: "stats",
   describe: "Show detailed history statistics",
-  handler: () => {
-    const stats = getHistoryStats()
-    console.log(JSON.stringify(stats, null, 2))
+  handler: (argv) => {
+    emitSuccess(argv, getHistoryStats())
   },
 }
 
 export const channelsCmd: CommandModule = {
   command: "channels",
   describe: "List unique channels in history",
-  handler: () => {
+  handler: (argv) => {
     const stats = getHistoryStats()
-    console.log(JSON.stringify(stats.channels, null, 2))
+    emitSuccess(argv, { channels: stats.channels, count: stats.channels.length })
   },
 }
 
@@ -235,36 +382,49 @@ export const topCmd: CommandModule = {
       default: 10,
     }),
   handler: (argv) => {
-    const items = getTopItems(argv.count as number)
-    console.log(JSON.stringify(items, null, 2))
+    const count = parsePositiveInt(argv.count, "Count")
+    const items = getTopItems(count)
+    emitList(argv, items, { total: items.length, limit: count })
   },
 }
 
 export const uniqueCmd: CommandModule = {
   command: "unique",
   describe: "Show unique videos from history",
-  handler: () => {
+  handler: (argv) => {
     const items = getUniqueItems()
-    console.log(JSON.stringify(items, null, 2))
+    emitList(argv, items, { total: items.length })
   },
 }
 
 export const deduplicateCmd: CommandModule = {
   command: "deduplicate",
   describe: "Remove duplicate entries from history",
-  handler: () => {
-    const removed = deduplicateHistory()
-    console.log(`Removed ${removed} duplicates`)
+  handler: async (argv) => {
+    const count = countDuplicateHistory()
+    if (isDryRun(argv)) {
+      emitSuccess(argv, { dryRun: true, action: "history.deduplicate", wouldRemove: count })
+      return
+    }
+    if (count > 0) {
+      await requireConfirmation(argv, `Remove ${count} duplicate history entries?`)
+    }
+    const removed = count > 0 ? deduplicateHistory() : 0
+    emitSuccess(argv, { removed }, `Removed ${removed} duplicates`)
   },
 }
 
 export const playCmd: CommandModule = {
-  command: "play <index>",
-  describe: "Play a specific history entry (1-based index from history list)",
+  command: "play [index]",
+  describe: "Play a history entry by 1-based index or --id",
   builder: (yargs) =>
     yargs
       .positional("index", {
         description: "History item number (1-based)",
+        type: "number",
+      })
+      .option("id", {
+        description: "History entry stable ID",
         type: "number",
       })
       .option("limit", {
@@ -284,48 +444,72 @@ export const playCmd: CommandModule = {
         alias: "v",
       })
       .option("cache", {
-        description: "Use last history browse/list cache for index lookup",
+        description: "Use last history browse cache for index lookup",
         type: "boolean",
-        default: true,
+        default: false,
       }),
   handler: async (argv) => {
-    const cached = argv.cache ? readJsonCache<HistoryItem[]>(HISTORY_CACHE_PATH) : null
-    const items = cached && cached.length > 0
-      ? cached
-      : getHistoryItems(argv.limit as number, argv.offset as number)
-    const index = Math.max((argv.index as number) - 1, 0)
-    const target = items[index]
+    const { limit, offset } = parsePage(argv as Record<string, unknown>, 50)
+    let items: HistoryItem[]
+    let target: HistoryItem | null = null
+    let index = -1
 
-    if (!target) {
-      console.log(`Invalid history index. Choose 1-${items.length}`)
+    if (argv.id !== undefined) {
+      if (typeof argv.id !== "number") throw validationError("--id must be a numeric history entry ID")
+      target = getHistoryItemById(argv.id)
+      if (!target) throw notFound(`History entry id ${argv.id} not found`)
+      items = getHistoryItems(limit, offset)
+      index = items.findIndex((item) => item.id === target!.id)
+    } else {
+      const cache = argv.cache ? readJsonCache<HistoryItem[]>(getHistoryCachePath()) : null
+      items = cache && Array.isArray(cache) && cache.length > 0 ? cache : getHistoryItems(limit, offset)
+      if (items.length === 0) {
+        throw notFound("History is empty", "Nothing has been played yet.")
+      }
+      if (argv.index === undefined) throw usageError("Specify a history index or --id")
+      const wanted = parsePositiveInt(argv.index, "History index")
+      if (wanted > items.length) {
+        throw validationError(`Invalid history index: ${wanted}`, `Choose 1-${items.length}.`)
+      }
+      index = wanted - 1
+      target = items[index]!
+    }
+
+    const queueSize = 1 + items.filter((item) => item.id !== target!.id).length
+    checkRevision(argv, stateRevision(listQueue()))
+    if (isDryRun(argv)) {
+      emitSuccess(argv, {
+        dryRun: true,
+        action: "history.play",
+        playing: target,
+        queueSize,
+        queueRevision: stateRevision(listQueue()),
+      })
       return
     }
 
     clearQueue()
-    const queueItem = addToQueue(target.url, target.title || undefined, target.channel || undefined, target.duration || undefined)
-    for (let i = 0; i < items.length; i++) {
-      if (i !== index) {
-        const item = items[i]
-        addToQueue(item.url, item.title || undefined, item.channel || undefined, item.duration || undefined)
-      }
+    const first = addToQueue(
+      target.url,
+      target.title || undefined,
+      target.channel || undefined,
+      target.duration || undefined,
+    )
+    for (const item of items) {
+      if (item.id === target.id) continue
+      addToQueue(item.url, item.title || undefined, item.channel || undefined, item.duration || undefined)
     }
-    setCurrent(queueItem.id)
+    setCurrent(first.id)
 
     await withClient(async (client) => {
-      await mpv.playlistClear(client)
-      await mpv.play(client, target.url)
-      for (let i = 0; i < items.length; i++) {
-        if (i !== index) {
-          await mpv.append(client, items[i].url)
-        }
-      }
-      await mpv.setVideoEnabled(client, !!argv.video)
-      await mpv.setRepeatMode(client, getRepeatMode())
-      await mpv.unpause(client)
+      await syncQueueToMpv(client, 0, Boolean(argv.video))
     })
 
     addToHistory(target.url, target.title || undefined, target.channel || undefined, target.duration || undefined)
-
-    console.log(JSON.stringify(queueItem, null, 2))
+    emitSuccess(argv, {
+      played: target,
+      queueSize,
+      queueRevision: stateRevision(listQueue()),
+    }, `Playing from history: ${target.title || target.url}`)
   },
 }

@@ -1,10 +1,41 @@
 import type { CommandModule } from "yargs"
-import { exportHistory, importHistory } from "../../db/history"
+import { exportHistory, importHistory, type HistoryItem } from "../../db/history"
 import { readFileSync, writeFileSync } from "fs"
+import {
+  emitSuccess,
+  isDryRun,
+  parseJsonFile,
+  requireConfirmation,
+  validationError,
+} from "../../cli/runtime"
+
+function normalizeImportItems(raw: unknown): Omit<HistoryItem, "id">[] {
+  if (!Array.isArray(raw)) {
+    throw validationError("History import file must contain a JSON array")
+  }
+  const items: Omit<HistoryItem, "id">[] = []
+  for (let i = 0; i < raw.length; i++) {
+    const entry = raw[i] as Record<string, unknown>
+    if (!entry || typeof entry.url !== "string" || !entry.url.trim()) {
+      throw validationError(`Invalid history item at index ${i}: missing url`)
+    }
+    items.push({
+      url: entry.url,
+      title: typeof entry.title === "string" ? entry.title : null,
+      channel: typeof entry.channel === "string" ? entry.channel : null,
+      duration: typeof entry.duration === "number" ? entry.duration : null,
+      startedAt: typeof entry.startedAt === "string" ? entry.startedAt : null,
+      finishedAt: typeof entry.finishedAt === "string" ? entry.finishedAt : null,
+      watchedDuration: typeof entry.watchedDuration === "number" ? entry.watchedDuration : null,
+      playedAt: typeof entry.playedAt === "string" ? entry.playedAt : null,
+    })
+  }
+  return items
+}
 
 export const exportCmd: CommandModule = {
   command: "export [file]",
-  describe: "Export history to JSON file",
+  describe: "Export history to JSON file or stdout",
   builder: (yargs) =>
     yargs
       .positional("file", {
@@ -16,14 +47,22 @@ export const exportCmd: CommandModule = {
         type: "number",
       }),
   handler: (argv) => {
-    const items = exportHistory(argv.limit as number | undefined)
-    const data = JSON.stringify(items, null, 2)
-    if (argv.file) {
-      writeFileSync(argv.file as string, data)
-      console.log(`Exported to ${argv.file}`)
-    } else {
-      console.log(data)
+    const limit = argv.limit as number | undefined
+    if (limit !== undefined && (!Number.isInteger(limit) || limit < 1)) {
+      throw validationError("--limit must be a positive integer")
     }
+    const items = exportHistory(limit)
+    const file = argv.file as string | undefined
+    if (file) {
+      if (isDryRun(argv)) {
+        emitSuccess(argv, { dryRun: true, action: "history.export", file, count: items.length })
+        return
+      }
+      writeFileSync(file, JSON.stringify(items, null, 2))
+      emitSuccess(argv, { file, exported: items.length }, `Exported ${items.length} entries to ${file}`)
+      return
+    }
+    emitSuccess(argv, items)
   },
 }
 
@@ -41,11 +80,19 @@ export const importCmd: CommandModule = {
         type: "boolean",
         default: false,
       }),
-  handler: (argv) => {
-    const content = readFileSync(argv.file as string, "utf-8")
-    const items = JSON.parse(content)
-    const count = importHistory(items, argv.merge as boolean)
-    console.log(`Imported ${count} entries`)
+  handler: async (argv) => {
+    const file = argv.file as string
+    const merge = Boolean(argv.merge)
+    const items = normalizeImportItems(parseJsonFile(file))
+    if (isDryRun(argv)) {
+      emitSuccess(argv, { dryRun: true, action: "history.import", file, wouldImport: items.length, merge })
+      return
+    }
+    if (!merge) {
+      await requireConfirmation(argv, "Import without --merge replaces all existing history?")
+    }
+    const count = importHistory(items, merge)
+    emitSuccess(argv, { file, imported: count, merge }, `Imported ${count} entries`)
   },
 }
 
@@ -59,10 +106,13 @@ export const backupCmd: CommandModule = {
     }),
   handler: (argv) => {
     const items = exportHistory()
-    const data = JSON.stringify(items, null, 2)
-    const file = argv.file as string || `history-backup-${Date.now()}.json`
-    writeFileSync(file, data)
-    console.log(`Backed up to ${file}`)
+    const file = (argv.file as string | undefined) || `history-backup-${Date.now()}.json`
+    if (isDryRun(argv)) {
+      emitSuccess(argv, { dryRun: true, action: "history.backup", file, count: items.length })
+      return
+    }
+    writeFileSync(file, JSON.stringify(items, null, 2))
+    emitSuccess(argv, { file, entries: items.length }, `Backed up to ${file}`)
   },
 }
 
@@ -74,10 +124,15 @@ export const restoreCmd: CommandModule = {
       description: "Backup file path",
       type: "string",
     }),
-  handler: (argv) => {
-    const content = readFileSync(argv.file as string, "utf-8")
-    const items = JSON.parse(content)
+  handler: async (argv) => {
+    const file = argv.file as string
+    const items = normalizeImportItems(parseJsonFile(file))
+    if (isDryRun(argv)) {
+      emitSuccess(argv, { dryRun: true, action: "history.restore", file, wouldRestore: items.length })
+      return
+    }
+    await requireConfirmation(argv, "Restore replaces all existing history?")
     const count = importHistory(items, false)
-    console.log(`Restored ${count} entries`)
+    emitSuccess(argv, { file, restored: count }, `Restored ${count} entries`)
   },
 }

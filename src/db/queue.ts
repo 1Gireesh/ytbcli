@@ -1,6 +1,7 @@
 import { eq, asc } from "drizzle-orm"
 import { db } from "./index"
 import { queue, playbackState } from "./schema"
+import { nowSql } from "./time"
 
 export type QueueItem = typeof queue.$inferSelect
 
@@ -17,6 +18,26 @@ export function add(url: string, title?: string, channel?: string, duration?: nu
   }).run()
 
   return db.select().from(queue).orderBy(asc(queue.position)).all().pop()!
+}
+
+export function findById(id: number): QueueItem | null {
+  return db.select().from(queue).where(eq(queue.id, id)).get() || null
+}
+
+export function removeById(id: number): boolean {
+  const item = findById(id)
+  if (!item) return false
+  db.delete(queue).where(eq(queue.id, id)).run()
+  db.update(playbackState).set({ queueId: null, updatedAt: nowSql() }).where(eq(playbackState.queueId, id)).run()
+  reorder()
+  return true
+}
+
+export function moveById(id: number, to: number): boolean {
+  const items = list()
+  const from = items.findIndex((item) => item.id === id)
+  if (from < 0) return false
+  return move(from, to)
 }
 
 export function remove(index: number): boolean {
@@ -73,7 +94,7 @@ export function setCurrent(queueId: number | null): void {
     db.update(playbackState)
       .set({
         queueId,
-        updatedAt: new Date().toISOString(),
+        updatedAt: nowSql(),
       })
       .run()
   } else {
@@ -135,7 +156,7 @@ export function setPosition(seconds: number): void {
     db.update(playbackState)
       .set({
         position: seconds,
-        updatedAt: new Date().toISOString(),
+        updatedAt: nowSql(),
       })
       .run()
   } else {

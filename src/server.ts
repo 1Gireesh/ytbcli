@@ -1,16 +1,11 @@
-import { drizzle } from "drizzle-orm/bun-sqlite"
-import { Database } from "bun:sqlite"
 import { join } from "path"
-import { existsSync, readFileSync } from "fs"
+import { readFileSync } from "fs"
 import * as schema from "./db/schema"
+import { db } from "./db/index"
+import { getExportData, importData, type ExportSection } from "./db/export"
+import { listRatings, removeRating, setRating } from "./db/ratings"
+import { nowSql } from "./db/time"
 import { eq, like, desc, asc, sql, or } from "drizzle-orm"
-
-const DATA_DIR = join(process.env.HOME || "~", ".local/share/ytcli")
-const DB_PATH = join(DATA_DIR, "ytcli.db")
-const sqlite = new Database(DB_PATH)
-sqlite.exec("PRAGMA journal_mode = WAL")
-sqlite.exec("PRAGMA foreign_keys = ON")
-const db = drizzle(sqlite, { schema })
 
 const FRONTEND_PATH = join(import.meta.dir, "frontend", "index.html")
 
@@ -85,7 +80,7 @@ const routes: Record<string, (req: Request, params: Record<string, string>) => R
   "PATCH /api/playlists/:name": async (req, params) => {
     const { name: newName } = await body(req)
     if (!newName) return error("name required")
-    const r = db.update(schema.playlists).set({ name: newName, updatedAt: new Date().toISOString() }).where(eq(schema.playlists.name, params.name)).run()
+    const r = db.update(schema.playlists).set({ name: newName, updatedAt: nowSql() }).where(eq(schema.playlists.name, params.name)).run()
     return json({ renamed: r.changes > 0 })
   },
   "POST /api/playlists/:name/copy": async (req, params) => {
@@ -276,7 +271,7 @@ const routes: Record<string, (req: Request, params: Record<string, string>) => R
     const { queueId } = await body(req)
     const existing = db.select().from(schema.playbackState).limit(1).get()
     if (existing) {
-      db.update(schema.playbackState).set({ queueId: queueId || null, updatedAt: new Date().toISOString() }).run()
+      db.update(schema.playbackState).set({ queueId: queueId || null, updatedAt: nowSql() }).run()
     } else {
       db.insert(schema.playbackState).values({ id: 1, queueId: queueId || null, position: 0 }).run()
     }
@@ -297,7 +292,7 @@ const routes: Record<string, (req: Request, params: Record<string, string>) => R
     const { position } = await body(req)
     const existing = db.select().from(schema.playbackState).limit(1).get()
     if (existing) {
-      db.update(schema.playbackState).set({ position: position || 0, updatedAt: new Date().toISOString() }).run()
+      db.update(schema.playbackState).set({ position: position || 0, updatedAt: nowSql() }).run()
     } else {
       db.insert(schema.playbackState).values({ id: 1, queueId: null, position: position || 0 }).run()
     }
@@ -389,7 +384,7 @@ const routes: Record<string, (req: Request, params: Record<string, string>) => R
     if (!key || value === undefined) return error("key and value required")
     const existing = db.select().from(schema.config).where(eq(schema.config.key, key)).get()
     if (existing) {
-      db.update(schema.config).set({ value, updatedAt: new Date().toISOString() }).where(eq(schema.config.key, key)).run()
+      db.update(schema.config).set({ value, updatedAt: nowSql() }).where(eq(schema.config.key, key)).run()
     } else {
       db.insert(schema.config).values({ key, value }).run()
     }
@@ -405,60 +400,48 @@ const routes: Record<string, (req: Request, params: Record<string, string>) => R
   },
 
   // ── Export / Import ────────────────────────────────────────
-  "GET /api/export": () => {
-    const allPls = db.select().from(schema.playlists).all()
-    const allItems = db.select().from(schema.playlistItems).all()
-    const allQueue = db.select().from(schema.queue).all()
-    const allHistory = db.select().from(schema.history).all()
-    const allConfig = db.select().from(schema.config).all()
-    return json({
-      playlists: allPls.map(p => ({ name: p.name, items: allItems.filter(i => i.playlistId === p.id).map(i => ({ url: i.url, title: i.title, position: i.position })) })),
-      queue: allQueue.map(q => ({ url: q.url, title: q.title, channel: q.channel, duration: q.duration, position: q.position })),
-      history: allHistory.map(h => ({ url: h.url, title: h.title, channel: h.channel, duration: h.duration, startedAt: h.startedAt, finishedAt: h.finishedAt, watchedDuration: h.watchedDuration, playedAt: h.playedAt })),
-      config: allConfig.map(c => ({ key: c.key, value: c.value })),
-    })
+  "GET /api/export": (req) => {
+    const includeParam = new URL(req.url).searchParams.get("include")
+    const include = includeParam
+      ? includeParam.split(",").map(s => s.trim()).filter(Boolean) as ExportSection[]
+      : undefined
+    return json(getExportData(include))
   },
   "POST /api/import": async (req) => {
-    const { data, merge = false, include = ["playlists", "queue", "history", "config"] } = await body(req)
+    const { data, merge = false, include } = await body(req)
     if (!data) return error("data required")
-    let imported = 0
+    try {
+      const result = importData(data, { merge, include })
+      return json(result)
+    } catch (err) {
+      return error(err instanceof Error ? err.message : "Import failed", 400)
+    }
+  },
 
-    if (include.includes("playlists") && data.playlists) {
-      if (!merge) { db.delete(schema.playlistItems).run(); db.delete(schema.playlists).run() }
-      for (const p of data.playlists) {
-        const existing = getPlaylistByName(p.name)
-        let plId = existing?.id
-        if (!existing) { db.insert(schema.playlists).values({ name: p.name }).run(); plId = getPlaylistByName(p.name)?.id }
-        if (plId) for (const item of p.items || []) {
-          db.insert(schema.playlistItems).values({ playlistId: plId, url: item.url, title: item.title, position: item.position }).run()
-          imported++
-        }
-      }
+  // ── Ratings ────────────────────────────────────────────────
+  "GET /api/ratings": (req) => {
+    const params = new URL(req.url).searchParams
+    const minRating = Number(params.get("min") || "1")
+    const sortBy = (params.get("sort") || "rating") as "rating" | "date" | "title"
+    const limit = Number(params.get("limit") || "50")
+    const offset = Number(params.get("offset") || "0")
+    return json(listRatings({ minRating, sortBy, limit, offset }))
+  },
+  "POST /api/ratings": async (req) => {
+    const { url, rating, title, channel, duration } = await body(req)
+    if (!url) return error("url required")
+    if (typeof rating !== "number") return error("rating required")
+    try {
+      const saved = setRating(url, rating, title, channel, duration)
+      return json(saved, 201)
+    } catch (err) {
+      return error(err instanceof Error ? err.message : "Rating failed")
     }
-    if (include.includes("queue") && data.queue) {
-      if (!merge) db.delete(schema.queue).run()
-      const qItems = getQueueItems()
-      const maxPos = qItems.length ? Math.max(...qItems.map(i => i.position)) + 1 : 0
-      for (const q of data.queue) {
-        db.insert(schema.queue).values({ url: q.url, title: q.title, channel: q.channel, duration: q.duration, position: maxPos + q.position }).run()
-        imported++
-      }
-    }
-    if (include.includes("history") && data.history) {
-      if (!merge) db.delete(schema.history).run()
-      for (const h of data.history) {
-        db.insert(schema.history).values({ url: h.url, title: h.title, channel: h.channel, duration: h.duration, startedAt: h.startedAt, finishedAt: h.finishedAt, watchedDuration: h.watchedDuration, playedAt: h.playedAt }).run()
-        imported++
-      }
-    }
-    if (include.includes("config") && data.config) {
-      if (!merge) db.delete(schema.config).run()
-      for (const c of data.config) {
-        db.insert(schema.config).values({ key: c.key, value: c.value }).run()
-        imported++
-      }
-    }
-    return json({ imported })
+  },
+  "DELETE /api/ratings": (req) => {
+    const url = new URL(req.url).searchParams.get("url")
+    if (!url) return error("url required")
+    return json({ deleted: removeRating(url) })
   },
 }
 
@@ -472,7 +455,13 @@ function matchRoute(method: string, path: string): { handler: Function; params: 
     const params: Record<string, string> = {}
     let match = true
     for (let i = 0; i < routeParts.length; i++) {
-      if (routeParts[i].startsWith(":")) { params[routeParts[i].slice(1)] = pathParts[i] }
+      if (routeParts[i].startsWith(":")) {
+        try {
+          params[routeParts[i].slice(1)] = decodeURIComponent(pathParts[i] || "")
+        } catch {
+          params[routeParts[i].slice(1)] = pathParts[i] || ""
+        }
+      }
       else if (routeParts[i] !== pathParts[i]) { match = false; break }
     }
     if (match) return { handler, params }

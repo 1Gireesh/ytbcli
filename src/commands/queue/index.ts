@@ -1,4 +1,5 @@
 import type { CommandModule } from "yargs"
+import { registerCommands } from "../../cli/runtime"
 
 import {
   addCmd,
@@ -22,23 +23,23 @@ const command: CommandModule = {
   command: "queue <action>",
   describe: "Manage play queue",
   builder: (yargs) =>
-    yargs
-      .command(addCmd)
-      .command(playQueueCmd)
-      .command(syncCmd)
-      .command(listCmd)
-      .command(currentCmd)
-      .command(nextCmd)
-      .command(prevCmd)
-      .command(peekCmd)
-      .command(removeCmd)
-      .command(moveCmd)
-      .command(clearCmd)
-      .command(positionCmd)
-      .command(setPositionCmd)
-      .command(repeatCmd)
-      .command(shuffleCmd)
-      .demandCommand(1, "Specify a queue action"),
+    registerCommands(yargs, [
+      addCmd,
+      playQueueCmd,
+      syncCmd,
+      listCmd,
+      currentCmd,
+      nextCmd,
+      prevCmd,
+      peekCmd,
+      removeCmd,
+      moveCmd,
+      clearCmd,
+      positionCmd,
+      setPositionCmd,
+      repeatCmd,
+      shuffleCmd,
+    ]).demandCommand(1, "Specify a queue action"),
   handler: () => {},
 }
 

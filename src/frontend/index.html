@@ -80,6 +80,7 @@
   <button class="active" onclick="showTab('playlists')">Playlists</button>
   <button onclick="showTab('queue')">Queue</button>
   <button onclick="showTab('history')">History</button>
+  <button onclick="showTab('ratings')">Ratings</button>
   <button onclick="showTab('config')">Config</button>
   <button onclick="showTab('data')">Data</button>
 </div>
@@ -212,6 +213,30 @@
   </div>
 </div>
 
+<!-- ═══════════════════ RATINGS ═══════════════════ -->
+<div id="ratings" class="panel">
+  <div class="section">
+    <h2>Rate Song</h2>
+    <div class="grid-2">
+      <div class="col"><label>URL</label><input id="rUrl" placeholder="https://youtube.com/watch?v=..."></div>
+      <div class="col"><label>Title</label><input id="rTitle" placeholder="optional"></div>
+    </div>
+    <div class="grid-2" style="margin-top:6px">
+      <div class="col"><label>Channel</label><input id="rChannel" placeholder="optional"></div>
+      <div class="col"><label>Rating (1-10)</label><input id="rRating" type="number" min="1" max="10" placeholder="8"></div>
+    </div>
+    <button class="btn primary" onclick="addRating()" style="margin-top:6px">Save Rating</button>
+  </div>
+
+  <div class="section">
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px">
+      <h2 style="margin:0">Ratings</h2>
+      <button class="btn sm" onclick="loadRatings()">Refresh</button>
+    </div>
+    <div id="ratingsList" class="list"></div>
+  </div>
+</div>
+
 <!-- ═══════════════════ CONFIG ═══════════════════ -->
 <div id="config" class="panel">
   <div class="section">
@@ -300,6 +325,7 @@ function showTab(name) {
   if (name === 'playlists') loadPlaylists();
   if (name === 'queue') loadQueue();
   if (name === 'history') loadHistory();
+  if (name === 'ratings') loadRatings();
   if (name === 'config') loadConfig();
 }
 
@@ -662,6 +688,57 @@ async function showUniqueItems() {
   const items = await api('/api/history/unique');
   renderHistory(items);
   document.getElementById('historyStats').textContent = `${items.length} unique items`;
+}
+
+// ═══════════════════ RATINGS ═══════════════════
+async function loadRatings() {
+  const items = await api('/api/ratings?limit=200');
+  const el = document.getElementById('ratingsList');
+  if (!Array.isArray(items) || !items.length) {
+    el.innerHTML = '<div class="empty">No ratings yet</div>';
+    return;
+  }
+  el.innerHTML = items.map(r => `
+    <div class="item">
+      <div class="info">
+        <div class="title">${esc(r.title || r.url)}</div>
+        <div class="sub">${esc(r.channel || '')} ${esc(r.url)}</div>
+      </div>
+      <span class="badge">${r.rating}/10</span>
+      <div class="actions">
+        <button class="del" onclick="deleteRating('${esc(r.url)}')">✕</button>
+      </div>
+    </div>
+  `).join('');
+}
+
+async function addRating() {
+  const url = document.getElementById('rUrl').value.trim();
+  const rating = parseInt(document.getElementById('rRating').value, 10);
+  if (!url) return toast('URL required', true);
+  if (!rating || rating < 1 || rating > 10) return toast('Rating must be 1-10', true);
+  const r = await api('/api/ratings', {
+    method: 'POST',
+    body: JSON.stringify({
+      url,
+      rating,
+      title: document.getElementById('rTitle').value.trim() || undefined,
+      channel: document.getElementById('rChannel').value.trim() || undefined,
+    }),
+  });
+  if (r.error) return toast(r.error, true);
+  document.getElementById('rUrl').value = '';
+  document.getElementById('rTitle').value = '';
+  document.getElementById('rChannel').value = '';
+  document.getElementById('rRating').value = '';
+  toast('Rating saved');
+  loadRatings();
+}
+
+async function deleteRating(url) {
+  await api(`/api/ratings?url=${enc(url)}`, { method: 'DELETE' });
+  toast('Deleted');
+  loadRatings();
 }
 
 // ═══════════════════ CONFIG ═══════════════════

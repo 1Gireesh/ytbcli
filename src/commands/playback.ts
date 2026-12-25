@@ -1,63 +1,113 @@
 import type { CommandModule } from "yargs"
-import { existsSync, unlinkSync } from "fs"
-import { execSync } from "child_process"
+import { existsSync, unlinkSync, openSync, closeSync, statSync } from "fs"
+import { spawn } from "child_process"
 import { MpvClient, commands as mpv } from "../mpv"
 import { current, list, setCurrent } from "../db/queue"
 import { addToHistory } from "../db/history"
 import { getRepeatMode, isShuffleEnabled } from "../db/playback"
+import {
+  CliError,
+  EXIT_CODES,
+  checkRevision,
+  dependencyError,
+  emitSuccess,
+  isDryRun,
+  isMpvAutostartDisabled,
+  notFound,
+  stateRevision,
+  validationError,
+} from "../cli/runtime"
 
 const SOCKET_PATH = process.env.MPV_SOCKET || "/tmp/mpvsocket"
 
-function killMpvForSocket(): void {
+async function connectIfAvailable(): Promise<boolean> {
+  if (!existsSync(SOCKET_PATH)) return false
   try {
-    const output = execSync("ps aux | grep 'mpv.*input-ipc-server=" + SOCKET_PATH + "' | grep -v grep", {
-      encoding: "utf-8",
-    })
-    const pids = output.trim().split("\n").filter(Boolean).map(line => {
-      const parts = line.trim().split(/\s+/)
-      return parts[1]
-    }).filter(Boolean)
+    const client = new MpvClient()
+    await client.connect()
+    client.disconnect()
+    return true
+  } catch {
+    return false
+  }
+}
 
-    for (const pid of pids) {
-      try { execSync("kill " + pid) } catch {}
-    }
-
-    if (existsSync(SOCKET_PATH)) {
-      try { unlinkSync(SOCKET_PATH) } catch {}
+function cleanupStaleLock(lockPath: string): void {
+  try {
+    const stats = statSync(lockPath)
+    if (Date.now() - stats.mtimeMs > 10000) {
+      unlinkSync(lockPath)
     }
   } catch {}
 }
 
-async function ensureMpv(): Promise<void> {
-  if (existsSync(SOCKET_PATH)) {
+async function acquireLock(lockPath: string, timeoutMs = 4000): Promise<() => void> {
+  const deadline = Date.now() + timeoutMs
+  while (true) {
     try {
-      const client = new MpvClient()
-      await client.connect()
-      client.disconnect()
-      return
-    } catch {
-      killMpvForSocket()
+      const fd = openSync(lockPath, "wx")
+      closeSync(fd)
+      return () => {
+        try { unlinkSync(lockPath) } catch {}
+      }
+    } catch (err) {
+      cleanupStaleLock(lockPath)
+      if (Date.now() >= deadline) {
+        throw new CliError(
+          "BUSY",
+          "Another ytcli process is starting mpv",
+          EXIT_CODES.BUSY,
+          { hint: "Wait a moment and retry, or check for a stale .lock file next to the mpv socket." },
+        )
+      }
+      await new Promise((r) => setTimeout(r, 100))
     }
   }
+}
 
-  execSync(`nohup setsid mpv --idle --vid=no --input-ipc-server="${SOCKET_PATH}" </dev/null >/dev/null 2>&1 &`, {
-    stdio: "ignore",
-    shell: true,
-  })
+async function ensureMpv(): Promise<void> {
+  if (await connectIfAvailable()) return
 
-  for (let i = 0; i < 20; i++) {
-    await new Promise(r => setTimeout(r, 100))
-    if (existsSync(SOCKET_PATH)) {
-      try {
-        const client = new MpvClient()
-        await client.connect()
-        client.disconnect()
-        return
-      } catch {}
-    }
+  if (isMpvAutostartDisabled()) {
+    throw dependencyError(
+      "mpv is not running and automatic startup is disabled",
+      "Start mpv manually or omit --no-autostart / YTCLI_MPV_AUTOSTART=0.",
+    )
   }
 
-  throw new Error("Failed to start mpv")
+  if (existsSync(SOCKET_PATH)) {
+    throw dependencyError(
+      `mpv socket exists but is not accepting connections: ${SOCKET_PATH}`,
+      "Start a fresh mpv instance or remove the stale socket file manually.",
+    )
+  }
+
+  const lockPath = `${SOCKET_PATH}.lock`
+  const release = await acquireLock(lockPath)
+  try {
+    if (await connectIfAvailable()) return
+
+    const child = spawn(
+      "mpv",
+      ["--idle", "--vid=no", `--input-ipc-server=${SOCKET_PATH}`],
+      { detached: true, stdio: "ignore" },
+    )
+    child.on("error", () => {})
+    child.unref()
+
+    for (let i = 0; i < 30; i++) {
+      await new Promise((r) => setTimeout(r, 100))
+      if (await connectIfAvailable()) return
+    }
+
+    try { child.kill("SIGTERM") } catch {}
+    throw dependencyError(
+      "Failed to start mpv",
+      "Ensure mpv is installed and available on PATH, or start it manually.",
+    )
+  } finally {
+    release()
+  }
 }
 
 export async function withClient<T>(fn: (client: MpvClient) => Promise<T>): Promise<T> {
@@ -68,6 +118,24 @@ export async function withClient<T>(fn: (client: MpvClient) => Promise<T>): Prom
     return await fn(client)
   } finally {
     client.disconnect()
+  }
+}
+
+export async function withRunningClient<T>(fn: (client: MpvClient) => Promise<T>): Promise<T> {
+  const client = new MpvClient()
+  try {
+    await client.connect()
+    return await fn(client)
+  } finally {
+    client.disconnect()
+  }
+}
+
+export function playbackStateSummary(items = list(), mpvConnected = false, queueSynced = false) {
+  return {
+    mpvConnected,
+    queueSynced,
+    queueRevision: stateRevision(items),
   }
 }
 
@@ -91,19 +159,33 @@ export async function syncQueueToMpv(client: MpvClient, targetUrlOrIndex?: strin
 
   const playlist = await mpv.getPlaylist(client) as Array<{ filename: string; current?: boolean }> | undefined
   const matches = playlist && playlist.length === items.length && items.every((item, i) => playlist[i]?.filename === item.url)
+  let rebuilt = false
 
   if (!matches) {
-    await mpv.play(client, items[0].url)
+    const first = items[0]
+    if (!first) return
+    await mpv.play(client, first.url)
     for (let i = 1; i < items.length; i++) {
-      await mpv.append(client, items[i].url)
+      const item = items[i]
+      if (item) await mpv.append(client, item.url)
+    }
+    rebuilt = true
+  }
+
+  if (rebuilt) {
+    if (targetIndex >= 0 && targetIndex < items.length) {
+      await mpv.playlistPlayIndex(client, targetIndex)
+    }
+  } else {
+    const currentIndex = playlist?.findIndex(item => item.current) ?? -1
+    if (currentIndex !== targetIndex) {
+      await mpv.playlistPlayIndex(client, targetIndex)
     }
   }
 
-  if (targetIndex > 0 && targetIndex < items.length) {
-    await mpv.playlistPlayIndex(client, targetIndex)
-  }
-
-  setCurrent(items[targetIndex].id)
+  const target = items[targetIndex]
+  if (!target) return
+  setCurrent(target.id)
 
   if (video !== undefined) {
     await mpv.setVideoEnabled(client, video)
@@ -172,82 +254,110 @@ function resolvePrevIndex(currentIndex: number, size: number): number | null {
 export const statusCmd: CommandModule = {
   command: "status",
   describe: "Show playback status",
-  handler: async () => {
-    await withClient(async (client) => {
-      const [title, paused, volume, position, duration, path] = await Promise.allSettled([
-        client.getProperty<string>("media-title"),
-        client.getProperty<boolean>("pause"),
-        client.getProperty<number>("volume"),
-        client.getProperty<number>("time-pos"),
-        client.getProperty<number>("duration"),
-        client.getProperty<string>("path"),
-      ])
+  handler: async (argv) => {
+    const items = list()
+    try {
+      const result = await withRunningClient(async (client) => {
+        const [title, paused, volume, position, duration, path, playlist] = await Promise.allSettled([
+          client.getProperty<string>("media-title"),
+          client.getProperty<boolean>("pause"),
+          client.getProperty<number>("volume"),
+          client.getProperty<number>("time-pos"),
+          client.getProperty<number>("duration"),
+          client.getProperty<string>("path"),
+          client.getProperty<Array<{ filename: string }>>("playlist"),
+        ])
 
-      const currentPath = path.status === "fulfilled" ? path.value : null
-      let currentItem = null
+        const currentPath = path.status === "fulfilled" ? path.value : null
+        let currentItem = null
 
-      if (currentPath) {
-        const items = list()
-        const matched = items.find(
-          (i) => i.url === currentPath || (currentPath.includes(i.url.replace("https://www.youtube.com/watch?v=", "")))
-        )
-        if (matched) {
-          setCurrent(matched.id)
-          currentItem = matched
+        if (currentPath) {
+          const matched = items.find(
+            (i) => i.url === currentPath || (currentPath.includes(i.url.replace("https://www.youtube.com/watch?v=", ""))),
+          )
+          if (matched) {
+            if (!isDryRun(argv)) setCurrent(matched.id)
+            currentItem = matched
+          } else {
+            if (!isDryRun(argv)) setCurrent(null)
+          }
         } else {
-          setCurrent(null)
+          if (!isDryRun(argv)) setCurrent(null)
         }
-      } else {
-        setCurrent(null)
-      }
 
-      console.log(JSON.stringify({
-        queue: currentItem,
-        title: title.status === "fulfilled" ? title.value : null,
-        paused: paused.status === "fulfilled" ? paused.value : null,
-        volume: volume.status === "fulfilled" ? volume.value : null,
-        position: position.status === "fulfilled" ? position.value : null,
-        duration: duration.status === "fulfilled" ? duration.value : null,
-      }, null, 2))
-    })
+        const mpvPlaylist = playlist.status === "fulfilled" ? playlist.value : undefined
+        const queueSynced = Boolean(
+          mpvPlaylist &&
+          mpvPlaylist.length === items.length &&
+          items.every((item, i) => mpvPlaylist[i]?.filename === item.url),
+        )
+
+        return {
+          queue: currentItem,
+          title: title.status === "fulfilled" ? title.value : null,
+          paused: paused.status === "fulfilled" ? paused.value : null,
+          volume: volume.status === "fulfilled" ? volume.value : null,
+          position: position.status === "fulfilled" ? position.value : null,
+          duration: duration.status === "fulfilled" ? duration.value : null,
+          ...playbackStateSummary(items, true, queueSynced),
+        }
+      })
+      emitSuccess(argv, result)
+    } catch {
+      emitSuccess(argv, {
+        queue: current(),
+        title: null,
+        paused: null,
+        volume: null,
+        position: null,
+        duration: null,
+        ...playbackStateSummary(items, false, false),
+      })
+    }
   },
 }
 
 export const currentCmd: CommandModule = {
   command: "current",
   describe: "Show currently playing video",
-  handler: async () => {
+  handler: async (argv) => {
+    let result: Record<string, unknown> | undefined
     try {
-      await withClient(async (client) => {
+      result = await withRunningClient(async (client) => {
         const [path, title] = await Promise.allSettled([
           client.getProperty<string>("path"),
           client.getProperty<string>("media-title"),
         ])
         const currentPath = path.status === "fulfilled" ? path.value : null
         const mediaTitle = title.status === "fulfilled" ? title.value : null
+        const items = list()
 
         if (!currentPath) {
-          setCurrent(null)
-          console.log(JSON.stringify({ queue: null, message: "Nothing playing" }, null, 2))
-          return
+          if (!isDryRun(argv)) setCurrent(null)
+          return { queue: null, title: null, url: null, message: "Nothing playing", ...playbackStateSummary(items, true, false) }
         }
 
-        const items = list()
         const matched = items.find(
-          (i) => i.url === currentPath || (currentPath.includes(i.url.replace("https://www.youtube.com/watch?v=", "")))
+          (i) => i.url === currentPath || (currentPath.includes(i.url.replace("https://www.youtube.com/watch?v=", ""))),
         )
         if (matched) {
-          setCurrent(matched.id)
-          console.log(JSON.stringify({ queue: matched, title: mediaTitle, url: currentPath }, null, 2))
-        } else {
-          setCurrent(null)
-          console.log(JSON.stringify({ queue: null, title: mediaTitle, url: currentPath }, null, 2))
+          if (!isDryRun(argv)) setCurrent(matched.id)
+          return { queue: matched, title: mediaTitle, url: currentPath, ...playbackStateSummary(items, true, true) }
         }
+        if (!isDryRun(argv)) setCurrent(null)
+        return { queue: null, title: mediaTitle, url: currentPath, ...playbackStateSummary(items, true, false) }
       })
     } catch {
-      const currentItem = current()
-      console.log(JSON.stringify({ queue: currentItem }, null, 2))
+      const cur = current()
+      if (!cur) {
+        throw notFound("Nothing is currently playing", "Run `ytcli status` or `ytcli play <url>`.")
+      }
+      result = { queue: cur, ...playbackStateSummary(list(), false, false) }
     }
+    if (!result?.queue && !result?.url) {
+      throw notFound("Nothing is currently playing", "Run `ytcli status` or `ytcli play <url>`.")
+    }
+    emitSuccess(argv, result, undefined, { queueRevision: stateRevision(list()) })
   },
 }
 
@@ -263,28 +373,32 @@ export const nextCmd: CommandModule = {
     }),
   handler: async (argv) => {
     const items = list()
-    if (items.length === 0) {
-      console.log("No next item")
+    if (items.length === 0) throw notFound("No next item", "Add items with `ytcli queue add <url>` first.")
+    checkRevision(argv, stateRevision(items))
+
+    if (isDryRun(argv)) {
+      const curIdx = getCurrentIndex(items)
+      const targetIdx = resolveNextIndex(curIdx, items.length)
+      const target = targetIdx === null ? null : items[targetIdx]
+      if (!target) throw notFound("No next item")
+      emitSuccess(argv, { dryRun: true, action: "next", target, queueRevision: stateRevision(items) })
       return
     }
 
-    await withClient(async (client) => {
+    const result = await withClient(async (client) => {
       const playlist = await mpv.getPlaylist(client) as Array<{ filename: string; current?: boolean }> | undefined
       const matches = playlist && playlist.length === items.length && items.every((item, i) => playlist[i]?.filename === item.url)
 
       if (matches) {
         await mpv.playlistNext(client)
       } else {
-        const currentPath = await client.getProperty<string>("path").catch(() => null)
+        const currentPath = await client.getProperty<string>("path").catch(() => null as unknown as string)
         let curIdx = -1
         if (currentPath) {
           curIdx = items.findIndex((i) => i.url === currentPath || currentPath.includes(i.url.replace("https://www.youtube.com/watch?v=", "")))
         }
         const targetIdx = resolveNextIndex(curIdx, items.length)
-        if (targetIdx === null) {
-          console.log("No next item")
-          return
-        }
+        if (targetIdx === null) throw notFound("No next item")
         await syncQueueToMpv(client, targetIdx, !!argv.video)
       }
 
@@ -292,21 +406,22 @@ export const nextCmd: CommandModule = {
       await mpv.setRepeatMode(client, getRepeatMode())
       await mpv.unpause(client)
 
-      const newPath = await client.getProperty<string>("path").catch(() => null)
-      const newTitle = await client.getProperty<string>("media-title").catch(() => null)
+      const newPath = await client.getProperty<string>("path").catch(() => null as unknown as string)
+      const newTitle = await client.getProperty<string>("media-title").catch(() => null as unknown as string)
       const matched = items.find((i) => newPath && (i.url === newPath || newPath.includes(i.url.replace("https://www.youtube.com/watch?v=", ""))))
 
       if (matched) {
         setCurrent(matched.id)
         addToHistory(matched.url, matched.title || undefined, matched.channel || undefined, matched.duration || undefined)
-        console.log(JSON.stringify(matched, null, 2))
-      } else if (newPath) {
-        setCurrent(null)
-        console.log(JSON.stringify({ title: newTitle, url: newPath }, null, 2))
-      } else {
-        console.log("No next item")
+        return matched
       }
+      if (newPath) {
+        setCurrent(null)
+        return { title: newTitle, url: newPath }
+      }
+      throw notFound("No next item")
     })
+    emitSuccess(argv, result, undefined, { queueRevision: stateRevision(list()) })
   },
 }
 
@@ -322,28 +437,32 @@ export const prevCmd: CommandModule = {
     }),
   handler: async (argv) => {
     const items = list()
-    if (items.length === 0) {
-      console.log("No previous item")
+    if (items.length === 0) throw notFound("No previous item", "Add items with `ytcli queue add <url>` first.")
+    checkRevision(argv, stateRevision(items))
+
+    if (isDryRun(argv)) {
+      const curIdx = getCurrentIndex(items)
+      const targetIdx = resolvePrevIndex(curIdx, items.length)
+      const target = targetIdx === null ? null : items[targetIdx]
+      if (!target) throw notFound("No previous item")
+      emitSuccess(argv, { dryRun: true, action: "prev", target, queueRevision: stateRevision(items) })
       return
     }
 
-    await withClient(async (client) => {
+    const result = await withClient(async (client) => {
       const playlist = await mpv.getPlaylist(client) as Array<{ filename: string; current?: boolean }> | undefined
       const matches = playlist && playlist.length === items.length && items.every((item, i) => playlist[i]?.filename === item.url)
 
       if (matches) {
         await mpv.playlistPrev(client)
       } else {
-        const currentPath = await client.getProperty<string>("path").catch(() => null)
+        const currentPath = await client.getProperty<string>("path").catch(() => null as unknown as string)
         let curIdx = -1
         if (currentPath) {
           curIdx = items.findIndex((i) => i.url === currentPath || currentPath.includes(i.url.replace("https://www.youtube.com/watch?v=", "")))
         }
         const targetIdx = resolvePrevIndex(curIdx, items.length)
-        if (targetIdx === null) {
-          console.log("No previous item")
-          return
-        }
+        if (targetIdx === null) throw notFound("No previous item")
         await syncQueueToMpv(client, targetIdx, !!argv.video)
       }
 
@@ -351,36 +470,50 @@ export const prevCmd: CommandModule = {
       await mpv.setRepeatMode(client, getRepeatMode())
       await mpv.unpause(client)
 
-      const newPath = await client.getProperty<string>("path").catch(() => null)
-      const newTitle = await client.getProperty<string>("media-title").catch(() => null)
+      const newPath = await client.getProperty<string>("path").catch(() => null as unknown as string)
+      const newTitle = await client.getProperty<string>("media-title").catch(() => null as unknown as string)
       const matched = items.find((i) => newPath && (i.url === newPath || newPath.includes(i.url.replace("https://www.youtube.com/watch?v=", ""))))
 
       if (matched) {
         setCurrent(matched.id)
         addToHistory(matched.url, matched.title || undefined, matched.channel || undefined, matched.duration || undefined)
-        console.log(JSON.stringify(matched, null, 2))
-      } else if (newPath) {
-        setCurrent(null)
-        console.log(JSON.stringify({ title: newTitle, url: newPath }, null, 2))
-      } else {
-        console.log("No previous item")
+        return matched
       }
+      if (newPath) {
+        setCurrent(null)
+        return { title: newTitle, url: newPath }
+      }
+      throw notFound("No previous item")
     })
+    emitSuccess(argv, result, undefined, { queueRevision: stateRevision(list()) })
   },
 }
 
 export const pauseCmd: CommandModule = {
   command: "pause",
-  describe: "Pause playback",
-  handler: async () => {
-    await withClient((client) => mpv.togglePause(client))
+  describe: "Pause/unpause playback",
+  handler: async (argv) => {
+    if (isDryRun(argv)) {
+      emitSuccess(argv, { dryRun: true, action: "pause" })
+      return
+    }
+    const paused = await withClient(async (client) => {
+      await mpv.togglePause(client)
+      return client.getProperty<boolean>("pause").catch(() => null as unknown as boolean)
+    })
+    emitSuccess(argv, { action: "pause", paused }, "Toggled pause")
   },
 }
 
 export const stopCmd: CommandModule = {
   command: "stop",
   describe: "Stop playback",
-  handler: async () => {
+  handler: async (argv) => {
+    if (isDryRun(argv)) {
+      emitSuccess(argv, { dryRun: true, action: "stop" })
+      return
+    }
     await withClient((client) => mpv.stop(client))
+    emitSuccess(argv, { action: "stop" }, "Stopped")
   },
 }

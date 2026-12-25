@@ -1,6 +1,7 @@
 import { eq, desc, asc, gte } from "drizzle-orm"
 import { db } from "./index"
 import { ratings } from "./schema"
+import { nowSql } from "./time"
 
 export type RatingItem = typeof ratings.$inferSelect
 
@@ -24,7 +25,7 @@ export function setRating(
         title: title || existing.title,
         channel: channel || existing.channel,
         duration: duration || existing.duration,
-        updatedAt: new Date().toISOString(),
+        updatedAt: nowSql(),
       })
       .where(eq(ratings.id, existing.id))
       .run()
@@ -82,6 +83,14 @@ export function listRatings(options?: {
     .limit(limit)
     .offset(offset)
     .all()
+}
+
+export function countRatings(minRating = 1): number {
+  return db
+    .select({ id: ratings.id })
+    .from(ratings)
+    .where(gte(ratings.rating, minRating))
+    .all().length
 }
 
 export function getRatingsMap(): Map<string, number> {

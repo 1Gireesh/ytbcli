@@ -1,53 +1,96 @@
 import type { CommandModule } from "yargs"
-import { setRating, getRating, removeRating, listRatings, type RatingItem } from "../db/ratings"
-import { withClient } from "./playback"
+import { setRating, getRating, removeRating, listRatings, countRatings } from "../db/ratings"
+import { withRunningClient } from "./playback"
 import { current, list as listQueue } from "../db/queue"
 import { loadSearchCache, isVideoID } from "./play"
-import { getVideoInfo } from "../ytdlp"
+import {
+  emitList,
+  emitSuccess,
+  isDryRun,
+  notFound,
+  registerCommands,
+  requireConfirmation,
+  validationError,
+} from "../cli/runtime"
 
 function parseRatingValue(val: string | number): number {
-  if (typeof val === "number") return Math.round(val)
+  if (typeof val === "number") {
+    if (!Number.isInteger(val) || val < 1 || val > 10) {
+      throw validationError("Rating must be an integer between 1 and 10")
+    }
+    return val
+  }
   const clean = val.replace(/\/10$/, "").trim()
+  if (!/^\d+$/.test(clean)) {
+    throw validationError(`Rating must be between 1 and 10. Received: ${val}`)
+  }
   const parsed = Number.parseInt(clean, 10)
-  if (Number.isNaN(parsed) || parsed < 1 || parsed > 10) {
-    throw new Error(`Rating must be between 1 and 10. Received: ${val}`)
+  if (parsed < 1 || parsed > 10) {
+    throw validationError(`Rating must be between 1 and 10. Received: ${val}`)
   }
   return parsed
 }
 
-async function resolveTargetSong(target?: string): Promise<{ url: string; title?: string; channel?: string; duration?: number } | null> {
+function parseOptions(argv: Record<string, unknown>): { url?: string; videoId?: string } {
+  return {
+    url: argv.url as string | undefined,
+    videoId: (argv.videoId || argv["video-id"]) as string | undefined,
+  }
+}
+
+async function resolveTargetSong(
+  target?: string,
+  options: { url?: string; videoId?: string } = {},
+): Promise<{ url: string; title?: string; channel?: string; duration?: number } | null> {
+  if (options.url) {
+    const matched = listQueue().find((item) => item.url === options.url)
+    return {
+      url: options.url,
+      title: matched?.title || undefined,
+      channel: matched?.channel || undefined,
+      duration: matched?.duration || undefined,
+    }
+  }
+  if (options.videoId) {
+    if (!isVideoID(options.videoId)) {
+      throw validationError("--video-id must be an 11-character YouTube video ID")
+    }
+    const url = `https://youtu.be/${options.videoId}`
+    const matched = listQueue().find((item) => item.url === url)
+    return {
+      url,
+      title: matched?.title || undefined,
+      channel: matched?.channel || undefined,
+      duration: matched?.duration || undefined,
+    }
+  }
   if (target) {
-    if (/^\d+$/.test(target)) {
+    if (/^\d+$/.test(target) && !isVideoID(target)) {
       const idx = Number.parseInt(target, 10) - 1
       const cache = loadSearchCache()
       if (cache && cache.results[idx]) {
-        const item = cache.results[idx]
+        const item = cache.results[idx]!
         return { url: item.url, title: item.title, channel: item.channel }
       }
       const queueItems = listQueue()
       if (queueItems[idx]) {
-        const item = queueItems[idx]
+        const item = queueItems[idx]!
         return { url: item.url, title: item.title || undefined, channel: item.channel || undefined, duration: item.duration || undefined }
       }
+      throw validationError(`No search result or queue item #${target}`, "Run `ytcli search` first or pass --url/--video-id.")
     }
-
     const url = isVideoID(target) ? `https://youtu.be/${target}` : target
-    let title: string | undefined
-    let channel: string | undefined
-    let duration: number | undefined
-    try {
-      const info = await getVideoInfo(url)
-      if (info) {
-        title = info.title
-        channel = info.channel
-      }
-    } catch {}
-    return { url, title, channel, duration }
+    const matched = listQueue().find((item) => item.url === url)
+    return {
+      url,
+      title: matched?.title || undefined,
+      channel: matched?.channel || undefined,
+      duration: matched?.duration || undefined,
+    }
   }
 
-  // Detect currently playing from mpv
   try {
-    const mpvSong = await withClient(async (client) => {
+    const mpvSong = await withRunningClient(async (client) => {
       const [path, mediaTitle] = await Promise.allSettled([
         client.getProperty<string>("path"),
         client.getProperty<string>("media-title"),
@@ -99,113 +142,157 @@ export const listRateCmd: CommandModule = {
         description: "Number of ratings to list",
         type: "number",
         default: 50,
+      })
+      .option("offset", {
+        description: "Pagination offset",
+        type: "number",
+        default: 0,
       }),
   handler: (argv) => {
+    const min = Number(argv.min ?? 1)
+    const limit = Number(argv.limit ?? 50)
+    const offset = Number(argv.offset ?? 0)
+    if (!Number.isInteger(min) || min < 1 || min > 10) {
+      throw validationError("--min must be an integer between 1 and 10")
+    }
+    if (!Number.isInteger(limit) || limit < 0) throw validationError("--limit must be a non-negative integer")
+    if (!Number.isInteger(offset) || offset < 0) throw validationError("--offset must be a non-negative integer")
+    const sort = argv.sort as "rating" | "date" | "title"
     const items = listRatings({
-      minRating: argv.min as number,
-      sortBy: argv.sort as "rating" | "date" | "title",
-      limit: argv.limit as number,
+      minRating: min,
+      sortBy: sort,
+      limit,
+      offset,
     })
-    const formatted = items.map(i => ({
-      ...i,
-      ratingFormatted: `${i.rating}/10`,
-    }))
-    console.log(JSON.stringify(formatted, null, 2))
+    emitList(argv, items, {
+      total: countRatings(min),
+      offset,
+      limit,
+      extra: { minRating: min, sort },
+    })
   },
 }
 
 export const getRateCmd: CommandModule = {
   command: "get [target]",
-  describe: "Get rating for current song or given URL",
+  describe: "Get rating for current song or given URL/ID",
   builder: (yargs) =>
-    yargs.positional("target", {
-      description: "Target URL or leave empty for currently playing",
-      type: "string",
-    }),
+    yargs
+      .positional("target", {
+        description: "Target URL, video ID, or search/queue number",
+        type: "string",
+      })
+      .option("url", {
+        description: "Explicit URL target",
+        type: "string",
+      })
+      .option("video-id", {
+        description: "Explicit video ID target",
+        type: "string",
+      }),
   handler: async (argv) => {
-    const song = await resolveTargetSong(argv.target as string | undefined)
-    if (!song) {
-      console.log("No song currently playing")
-      return
-    }
-    const r = getRating(song.url)
-    if (!r) {
-      console.log(JSON.stringify({ url: song.url, title: song.title, rating: null, message: "Unrated" }, null, 2))
-      return
-    }
-    console.log(JSON.stringify({ ...r, ratingFormatted: `${r.rating}/10` }, null, 2))
+    const song = await resolveTargetSong(argv.target as string | undefined, parseOptions(argv as Record<string, unknown>))
+    if (!song) throw notFound("No song currently playing", "Pass a URL/ID or play a song first.")
+    const rating = getRating(song.url)
+    if (!rating) throw notFound(`No rating found for ${song.url}`, "Set one with `ytcli rate <1-10> <target>`.")
+    emitSuccess(argv, rating)
   },
 }
 
 export const removeRateCmd: CommandModule = {
   command: "remove [target]",
-  describe: "Remove rating for current song or given URL",
+  describe: "Remove rating for current song or given URL/ID",
   builder: (yargs) =>
-    yargs.positional("target", {
-      description: "Target URL or leave empty for currently playing",
-      type: "string",
-    }),
+    yargs
+      .positional("target", {
+        description: "Target URL, video ID, or search/queue number",
+        type: "string",
+      })
+      .option("url", {
+        description: "Explicit URL target",
+        type: "string",
+      })
+      .option("video-id", {
+        description: "Explicit video ID target",
+        type: "string",
+      }),
   handler: async (argv) => {
-    const song = await resolveTargetSong(argv.target as string | undefined)
-    if (!song) {
-      console.log("No target song found")
+    const song = await resolveTargetSong(argv.target as string | undefined, parseOptions(argv as Record<string, unknown>))
+    if (!song) throw notFound("No target song found", "Pass a URL/ID or play a song first.")
+    const existing = getRating(song.url)
+    if (!existing) throw notFound(`No rating found for ${song.url}`)
+    if (isDryRun(argv)) {
+      emitSuccess(argv, { dryRun: true, action: "rate.remove", removed: existing })
       return
     }
+    await requireConfirmation(argv, `Remove rating for ${existing.title || existing.url}?`)
     const removed = removeRating(song.url)
-    console.log(removed ? `Removed rating for: ${song.title || song.url}` : "No rating found")
+    if (!removed) throw notFound(`No rating found for ${song.url}`)
+    emitSuccess(argv, { removed: existing }, `Removed rating for: ${existing.title || existing.url}`)
   },
 }
 
 const rateCommand: CommandModule = {
   command: "rate [value] [target]",
-  describe: "Rate the currently playing song (1-10) or manage ratings",
+  describe: "Rate the currently playing song (1-10) or list ratings",
   builder: (yargs) =>
-    yargs
-      .command(listRateCmd)
-      .command(getRateCmd)
-      .command(removeRateCmd)
+    registerCommands(yargs, [listRateCmd, getRateCmd, removeRateCmd])
       .positional("value", {
         description: "Rating score from 1 to 10 (e.g. 3 or 3/10)",
         type: "string",
       })
       .positional("target", {
-        description: "Song URL, ID, or search number (optional, defaults to current song)",
+        description: "Song URL, video ID, or search/queue number (optional, defaults to current song)",
+        type: "string",
+      })
+      .option("url", {
+        description: "Explicit URL target",
+        type: "string",
+      })
+      .option("video-id", {
+        description: "Explicit video ID target",
         type: "string",
       }),
   handler: async (argv) => {
-    if (!argv.value) {
-      const items = listRatings()
-      console.log(JSON.stringify(items.map(i => ({ ...i, ratingFormatted: `${i.rating}/10` })), null, 2))
+    if (argv.value === undefined) {
+      const items = listRatings({ limit: 50 })
+      emitList(argv, items, {
+        total: countRatings(1),
+        limit: 50,
+        offset: 0,
+      })
       return
     }
 
-    if (argv.value === "list" || argv.value === "get" || argv.value === "remove") {
-      return
-    }
-
-    let score: number
-    try {
-      score = parseRatingValue(argv.value as string)
-    } catch (err) {
-      console.error(err instanceof Error ? err.message : err)
-      process.exit(1)
-    }
-
-    const song = await resolveTargetSong(argv.target as string | undefined)
+    const score = parseRatingValue(argv.value as string)
+    const song = await resolveTargetSong(argv.target as string | undefined, parseOptions(argv as Record<string, unknown>))
     if (!song) {
-      console.error("No song is currently playing. Specify a song URL: ytcli rate <1-10> <url>")
-      process.exit(1)
+      throw notFound("No song currently playing", "Specify a target: ytcli rate 8 <url>")
+    }
+    if (isDryRun(argv)) {
+      emitSuccess(argv, {
+        dryRun: true,
+        action: "rate.set",
+        score,
+        url: song.url,
+        title: song.title || null,
+      })
+      return
     }
 
     const saved = setRating(song.url, score, song.title, song.channel, song.duration)
-    console.log(JSON.stringify({
-      score: saved.rating,
-      rating: `${saved.rating}/10`,
-      title: saved.title || song.title,
-      channel: saved.channel || song.channel,
-      url: saved.url,
-      updatedAt: saved.updatedAt,
-    }, null, 2))
+    emitSuccess(
+      argv,
+      {
+        score: saved.rating,
+        rating: `${saved.rating}/10`,
+        title: saved.title || song.title,
+        channel: saved.channel || song.channel,
+        url: saved.url,
+        updatedAt: saved.updatedAt,
+      },
+      `Rated ${saved.title || saved.url}: ${saved.rating}/10`,
+    )
   },
 }
 
