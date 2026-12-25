@@ -205,6 +205,27 @@ ytcli rate remove [target] [--url <url>] [--video-id <11-char-id>] [--yes]
 
 Ratings accept scores from 1 to 10, including `8` or `8/10`.
 
+### Tracker
+
+```bash
+ytcli tracker stats
+ytcli tracker list [--sort watched|plays|repeats|recent|title] [--query text] [--limit n] [--offset n]
+ytcli tracker show [target] [--id <media-id>] [--url <url>] [--video-id <11-char-id>] [--events n]
+ytcli tracker events [--limit n] [--offset n] [--type play|repeat|pause|resume|seek|complete|stop|error|quit|end] [--url <url>] [--id <media-id>]
+ytcli tracker top [count] [--by watched|plays|repeats]
+ytcli tracker daily [days]
+ytcli tracker status
+ytcli tracker clear [--yes]
+```
+
+The tracker records watch time, play/repeat counts, completion/skip counts, and lightweight playback events (play, repeat, pause, resume, seek, complete, stop, error, quit, end) without a daemon. A small mpv Lua script is embedded by ytcli and passed via `--script` on mpv startup or attached to an already-running mpv via IPC. Events are appended to a compact JSONL log scoped to the database path (see `capabilities.paths.trackerLog`) and ingested into SQLite opportunistically before normal (non-`--dry-run`) CLI commands. Heartbeat deltas are aggregated into watch time; event log rows are bounded to the most recent 10,000 entries.
+
+- `tracker stats` returns aggregate watched seconds, plays, repeats, unique media, completions, skips, event count, and today's totals.
+- `tracker list` returns tracked media with stable numeric `id` values and aggregate counters; `tracker show` resolves by stable ID, URL, 11-character video ID, or text.
+- `tracker events` returns recent event rows, newest first, with optional type/URL/media-ID filters.
+- `tracker clear` is destructive and requires `--yes`/`--force`, interactive confirmation, or `--dry-run`.
+- Set config `tracker.enabled=false` to disable new tracker attachments/logging. `--dry-run` never ingests logs or writes tracker state.
+
 ### Config and data
 
 ```bash
@@ -214,7 +235,7 @@ ytcli config list
 ytcli config reset [key] [--yes]
 ytcli config path
 ytcli config fzf-aliases
-ytcli export [file] [--include playlists,queue,history,config,ratings]
+ytcli export [file] [--include playlists,queue,history,config,ratings,tracker]
 ytcli import <file> [--include ...] [--merge] [--yes]
 ```
 
@@ -245,6 +266,8 @@ ytcli download playlist <name> [selection] [--output dir]
 | `YTCLI_SESSION` | Default cache session namespace. |
 | `MPV_SOCKET` | mpv IPC socket path. Default: `/tmp/mpvsocket`. |
 | `YTCLI_MPV_AUTOSTART=0` | Disable automatic mpv startup, equivalent to `--no-autostart`. |
+
+10. The tracker Lua script is attached only to mpv processes used for playback and cleans up on shutdown. Its JSONL log and script live next to the database path so isolated `YTCLI_DB_PATH` environments do not share state. `--dry-run` skips tracker ingestion and script attachment.
 
 ## Out of scope
 

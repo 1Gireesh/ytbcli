@@ -24,6 +24,17 @@ function parseInclude(input: unknown): ExportSection[] {
   return Array.from(new Set(raw)) as ExportSection[]
 }
 
+function sectionCount(value: unknown): number {
+  if (Array.isArray(value)) return value.length
+  if (value && typeof value === "object") {
+    const tracker = value as { media?: unknown[]; events?: unknown[]; daily?: unknown[] }
+    if (Array.isArray(tracker.media) || Array.isArray(tracker.events) || Array.isArray(tracker.daily)) {
+      return (tracker.media?.length || 0) + (tracker.events?.length || 0) + (tracker.daily?.length || 0)
+    }
+  }
+  return 0
+}
+
 export const exportAllCmd: CommandModule = {
   command: "export [file]",
   describe: "Export all data to JSON file or stdout",
@@ -51,7 +62,7 @@ export const exportAllCmd: CommandModule = {
         action: "export",
         file,
         include,
-        counts: Object.fromEntries(Object.entries(data).map(([key, value]) => [key, Array.isArray(value) ? value.length : 0])),
+        counts: Object.fromEntries(Object.entries(data).map(([key, value]) => [key, sectionCount(value)])),
       })
       return
     }
@@ -61,7 +72,7 @@ export const exportAllCmd: CommandModule = {
       {
         file,
         include,
-        counts: Object.fromEntries(Object.entries(data).map(([key, value]) => [key, Array.isArray(value) ? value.length : 0])),
+        counts: Object.fromEntries(Object.entries(data).map(([key, value]) => [key, sectionCount(value)])),
       },
       `Exported to ${file}`,
     )

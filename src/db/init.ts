@@ -89,6 +89,53 @@ export function initializeDatabase(sqlite: Database): void {
       created_at TEXT DEFAULT (datetime('now')),
       updated_at TEXT DEFAULT (datetime('now'))
     );
+
+    CREATE TABLE IF NOT EXISTS media_stats (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      url TEXT NOT NULL UNIQUE,
+      title TEXT,
+      channel TEXT,
+      duration INTEGER,
+      play_count INTEGER NOT NULL DEFAULT 0,
+      repeat_count INTEGER NOT NULL DEFAULT 0,
+      watched_seconds INTEGER NOT NULL DEFAULT 0,
+      completed_count INTEGER NOT NULL DEFAULT 0,
+      skip_count INTEGER NOT NULL DEFAULT 0,
+      last_position REAL NOT NULL DEFAULT 0,
+      first_played_at TEXT,
+      last_played_at TEXT,
+      created_at TEXT DEFAULT (datetime('now')),
+      updated_at TEXT DEFAULT (datetime('now'))
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_media_stats_watched ON media_stats(watched_seconds DESC);
+    CREATE INDEX IF NOT EXISTS idx_media_stats_plays ON media_stats(play_count DESC);
+    CREATE INDEX IF NOT EXISTS idx_media_stats_repeats ON media_stats(repeat_count DESC);
+    CREATE INDEX IF NOT EXISTS idx_media_stats_last ON media_stats(last_played_at DESC);
+
+    CREATE TABLE IF NOT EXISTS tracker_events (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      url TEXT NOT NULL,
+      event TEXT NOT NULL,
+      detail TEXT,
+      title TEXT,
+      position REAL,
+      duration INTEGER,
+      delta_seconds INTEGER NOT NULL DEFAULT 0,
+      at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_tracker_events_at ON tracker_events(at DESC, id DESC);
+    CREATE INDEX IF NOT EXISTS idx_tracker_events_url ON tracker_events(url, at DESC);
+    CREATE INDEX IF NOT EXISTS idx_tracker_events_event ON tracker_events(event);
+
+    CREATE TABLE IF NOT EXISTS tracker_daily (
+      day TEXT PRIMARY KEY,
+      watched_seconds INTEGER NOT NULL DEFAULT 0,
+      plays INTEGER NOT NULL DEFAULT 0,
+      repeats INTEGER NOT NULL DEFAULT 0,
+      updated_at TEXT DEFAULT (datetime('now'))
+    );
   `)
 
   ensureColumn(sqlite, "queue", "channel", "TEXT")

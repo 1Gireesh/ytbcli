@@ -5,6 +5,7 @@ import { MpvClient, commands as mpv } from "../mpv"
 import { current, list, setCurrent } from "../db/queue"
 import { addToHistory } from "../db/history"
 import { getRepeatMode, isShuffleEnabled } from "../db/playback"
+import { attachTrackerScript, ensureTrackerScript } from "../tracker/lua"
 import {
   CliError,
   EXIT_CODES,
@@ -12,6 +13,7 @@ import {
   dependencyError,
   emitSuccess,
   isDryRun,
+  isRuntimeDryRun,
   isMpvAutostartDisabled,
   notFound,
   stateRevision,
@@ -87,9 +89,12 @@ async function ensureMpv(): Promise<void> {
   try {
     if (await connectIfAvailable()) return
 
+    const trackerScript = ensureTrackerScript()
+    const mpvArgs = ["--idle", "--vid=no", `--input-ipc-server=${SOCKET_PATH}`]
+    if (trackerScript) mpvArgs.push(`--script=${trackerScript}`)
     const child = spawn(
       "mpv",
-      ["--idle", "--vid=no", `--input-ipc-server=${SOCKET_PATH}`],
+      mpvArgs,
       { detached: true, stdio: "ignore" },
     )
     child.on("error", () => {})
@@ -115,6 +120,7 @@ export async function withClient<T>(fn: (client: MpvClient) => Promise<T>): Prom
   const client = new MpvClient()
   try {
     await client.connect()
+    if (!isRuntimeDryRun()) await attachTrackerScript(client)
     return await fn(client)
   } finally {
     client.disconnect()
@@ -125,6 +131,7 @@ export async function withRunningClient<T>(fn: (client: MpvClient) => Promise<T>
   const client = new MpvClient()
   try {
     await client.connect()
+    if (!isRuntimeDryRun()) await attachTrackerScript(client)
     return await fn(client)
   } finally {
     client.disconnect()

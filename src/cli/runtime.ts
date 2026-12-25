@@ -3,6 +3,7 @@ import { createHash } from "node:crypto"
 import { readFileSync } from "node:fs"
 import { createInterface } from "node:readline/promises"
 import { stdin as input, stdout as output } from "node:process"
+import { ingestTrackerLog } from "../tracker/ingest"
 
 export const CLI_VERSION = "1.0.0"
 export const SCHEMA_VERSION = 1
@@ -151,6 +152,7 @@ let runtimeSession: string | undefined
 let runtimeTimeoutMs: number | undefined
 let runtimeSeed: number | undefined
 let runtimeMpvAutostartDisabled = false
+let runtimeDryRun = false
 
 export function configureGlobal(argv: CliArgv): void {
   runtimeSession = (argv.session as string | undefined) || process.env.YTCLI_SESSION || undefined
@@ -160,6 +162,7 @@ export function configureGlobal(argv: CliArgv): void {
   runtimeMpvAutostartDisabled =
     Boolean(argv.noAutostart || argv["no-autostart"]) ||
     process.env.YTCLI_MPV_AUTOSTART === "0"
+  runtimeDryRun = Boolean(argv.dryRun || argv["dry-run"])
 }
 
 export function getSession(): string | undefined {
@@ -480,9 +483,18 @@ export function isDryRun(argv: CliArgv): boolean {
   return Boolean(argv.dryRun || argv["dry-run"])
 }
 
+export function isRuntimeDryRun(): boolean {
+  return runtimeDryRun
+}
+
 function wrapHandler(handler: CommandModule["handler"]): CommandModule["handler"] {
   return async (argv) => {
     configureGlobal(argv as CliArgv)
+    if (!isDryRun(argv as CliArgv)) {
+      try {
+        ingestTrackerLog()
+      } catch {}
+    }
     try {
       await handler(argv)
     } catch (err) {

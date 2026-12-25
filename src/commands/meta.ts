@@ -3,6 +3,7 @@ import { existsSync } from "fs"
 import { join } from "path"
 import { sqlite, DB_PATH } from "../db/index"
 import { MpvClient } from "../mpv"
+import { getTrackerLogPath, getTrackerScriptPath, isTrackerEnabled } from "../tracker/lua"
 import {
   CLI_VERSION,
   EXIT_CODES,
@@ -89,6 +90,13 @@ const COMMANDS = [
   { name: "config reset", description: "Reset all or one config key", args: ["key?"], options: [], readOnly: false, destructive: true, idempotent: true, requiresMpv: false },
   { name: "config path", description: "Show database path", args: [], options: [], readOnly: true, destructive: false, idempotent: true, requiresMpv: false },
   { name: "config fzf-aliases", description: "Print shell aliases for fzf helpers", args: [], options: [], readOnly: true, destructive: false, idempotent: true, requiresMpv: false },
+  { name: "tracker stats", description: "Show aggregate watch time, play, and repeat totals", args: [], options: [], readOnly: true, destructive: false, idempotent: true, requiresMpv: false },
+  { name: "tracker list", description: "List tracked media statistics", args: [], options: ["sort", "query", "limit", "offset"], readOnly: true, destructive: false, idempotent: true, requiresMpv: false },
+  { name: "tracker show", description: "Show tracked media details and recent events", args: ["target?"], options: ["id", "url", "video-id", "events"], readOnly: true, destructive: false, idempotent: true, requiresMpv: false },
+  { name: "tracker events", description: "Show tracker playback event logs", args: [], options: ["limit", "offset", "type", "url", "id"], readOnly: true, destructive: false, idempotent: true, requiresMpv: false },  { name: "tracker top", description: "Show top tracked media", args: ["count?"], options: ["by"], readOnly: true, destructive: false, idempotent: true, requiresMpv: false },
+  { name: "tracker daily", description: "Show daily watch/play/repeat totals", args: ["days?"], options: [], readOnly: true, destructive: false, idempotent: true, requiresMpv: false },
+  { name: "tracker clear", description: "Clear tracked statistics and event logs", args: [], options: [], readOnly: false, destructive: true, idempotent: true, requiresMpv: false },
+  { name: "tracker status", description: "Show tracker configuration and pending log state", args: [], options: [], readOnly: true, destructive: false, idempotent: true, requiresMpv: false },
   { name: "export", description: "Export database sections to JSON", args: ["file?"], options: ["include"], readOnly: true, destructive: false, idempotent: true, requiresMpv: false },
   { name: "import", description: "Import database sections from JSON", args: ["file"], options: ["include", "merge"], readOnly: false, destructive: false, idempotent: false, requiresMpv: false },
   { name: "download current", description: "Download currently playing item as mp3", args: [], options: ["output"], readOnly: false, destructive: false, idempotent: false, requiresMpv: false },
@@ -143,11 +151,14 @@ export const capabilitiesCmd: CommandModule = {
         stableIds: true,
         revisionChecks: true,
         sessionCaches: true,
+        tracker: true,
         mcp: false,
       },
       paths: {
         database: DB_PATH,
         mpvSocket: process.env.MPV_SOCKET || "/tmp/mpvsocket",
+        trackerScript: getTrackerScriptPath(),
+        trackerLog: getTrackerLogPath(),
       },
       dependencies: {
         mpv: { available: Boolean(mpv), path: mpv },
@@ -185,9 +196,10 @@ export const doctorCmd: CommandModule = {
     const tables = new Set(
       (sqlite.query("SELECT name FROM sqlite_master WHERE type = 'table'").all() as Array<{ name: string }>).map((r) => r.name),
     )
-    const requiredTables = ["playlists", "playlist_items", "queue", "playback_state", "history", "config", "ratings"]
+    const requiredTables = ["playlists", "playlist_items", "queue", "playback_state", "history", "config", "ratings", "media_stats", "tracker_events", "tracker_daily"]
     const missingTables = requiredTables.filter((t) => !tables.has(t))
     const socketUp = await socketReachable(socket)
+    const trackerEnabled = isTrackerEnabled()
 
     const checks = [
       {
@@ -207,6 +219,14 @@ export const doctorCmd: CommandModule = {
         ok: Boolean(ytdlp),
         message: ytdlp ? `found at ${ytdlp}` : "yt-dlp not found on PATH",
         ...(ytdlp ? {} : { hint: "Install yt-dlp or add it to PATH." }),
+      },
+      {
+        name: "tracker",
+        ok: tables.has("media_stats") && tables.has("tracker_events") && tables.has("tracker_daily"),
+        message: trackerEnabled
+          ? `enabled (lua log at ${getTrackerLogPath()})`
+          : "disabled via config tracker.enabled=false",
+        details: { enabled: trackerEnabled, script: getTrackerScriptPath(), log: getTrackerLogPath() },
       },
       {
         name: "mpv_socket",

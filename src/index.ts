@@ -12,6 +12,7 @@ import { exportAllCmd, importAllCmd } from "./commands/data"
 import downloadCommand from "./commands/download"
 import rateCommand from "./commands/rate"
 import { statusCmd, currentCmd, nextCmd, prevCmd, pauseCmd, stopCmd } from "./commands/playback"
+import trackerCommand from "./commands/tracker"
 import { metaCommands } from "./commands/meta"
 import {
   CLI_VERSION,
@@ -44,6 +45,7 @@ registerCommands(cli, [
   historyCommand,
   rateCommand,
   configCommand,
+  trackerCommand,
   exportAllCmd,
   importAllCmd,
   downloadCommand,
